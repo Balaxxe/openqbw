@@ -67,8 +67,7 @@ use openqbw::{
     Enterprise24R21TransformKeyResolutionError, LineItem, MaterializedPostingDate, PageAttribution,
     QuickBooksAccrualTrialBalancePolicy, SourceSnapshotId, SysIndexEntry, SysTableEntry,
     TransactionHeader, adapt_complete_schema, attest_enterprise24_r21_catalog,
-    build_enterprise24_accounting_pipeline,
-    build_enterprise24_accounting_pipeline_with_general_journal_header_witnesses,
+    build_enterprise24_accounting_pipeline_with_journal_context,
     collect_enterprise24_bill_header_master_witnesses,
     collect_enterprise24_bill_table_rows_with_context,
     collect_enterprise24_bill_table_rows_with_lifecycle_schema,
@@ -1893,12 +1892,21 @@ fn build_local_enterprise24_ledger_from_attestation(
     }
     let account_rows = account_rows.context("Enterprise account table policy missing")?;
     let snapshot = SourceSnapshotId::new(snapshot_id).context("invalid --snapshot-id")?;
-    let mut result = build_enterprise24_accounting_pipeline(
+    let journal_metadata = openqbw::GeneralJournalMetadata::from_store(
+        store,
+        transform_key,
+        &scan,
+        &tables,
+        &catalog.columns,
+    );
+    let mut result = build_enterprise24_accounting_pipeline_with_journal_context(
         snapshot.clone(),
         &catalog.columns,
         &account_rows,
         &posting_rows,
         &schemas,
+        &[],
+        &journal_metadata,
     );
     let general_journal_classification_blocked =
         result.diagnostics.blockers.iter().any(|blocker| {
@@ -1918,13 +1926,24 @@ fn build_local_enterprise24_ledger_from_attestation(
         let general_journal_header_witnesses =
             collect_enterprise24_general_journal_header_metadata_witnesses(&header_scan)
                 .context("collecting consensus General Journal header witnesses")?;
-        result = build_enterprise24_accounting_pipeline_with_general_journal_header_witnesses(
+        result = build_enterprise24_accounting_pipeline_with_journal_context(
             snapshot,
             &catalog.columns,
             &account_rows,
             &posting_rows,
             &schemas,
             &general_journal_header_witnesses,
+            &journal_metadata,
+        );
+    }
+    if result.ledger.is_some()
+        && (result.diagnostics.journal_details_unavailable != 0
+            || result.diagnostics.journal_names_unresolved != 0)
+    {
+        eprintln!(
+            "General Journal metadata (all dates): {} lines with unavailable details, {} unresolved name references",
+            result.diagnostics.journal_details_unavailable,
+            result.diagnostics.journal_names_unresolved
         );
     }
     result.ledger.with_context(|| {

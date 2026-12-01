@@ -304,6 +304,8 @@ mod tests {
                 provenance: PostingProvenance::new(id, None, None, "synthetic").unwrap(),
                 transaction_type: None,
                 memo: None,
+                name: None,
+                document_number: None,
             });
         let ledger = Ledger::new(accounts, postings, LedgerCompleteness::Complete).unwrap();
         let metadata = ReportMetadata {

@@ -150,6 +150,13 @@ impl PostingExclusion {
         }
     }
 
+    pub(crate) fn zero_activity_mut(&mut self) -> Option<&mut crate::ZeroActivity> {
+        match &mut self.details {
+            PostingExclusionDetails::CanonicalZero(activity) => Some(activity),
+            PostingExclusionDetails::Ordinary { .. } => None,
+        }
+    }
+
     /// Returns the physical/source evidence for the handled row.
     pub fn provenance(&self) -> &crate::PostingProvenance {
         match &self.details {
@@ -539,6 +546,8 @@ mod tests {
             .unwrap(),
             transaction_type: Some("Check".to_owned()),
             memo: Some("Synthetic activity".to_owned()),
+            name: None,
+            document_number: None,
         }
     }
 

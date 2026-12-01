@@ -84,6 +84,56 @@ pub struct EnterpriseTableStoreScan {
 }
 
 impl EnterpriseTableStoreScan {
+    /// Visits physically present records once, only while every candidate
+    /// agrees on the table, slot directory and complete record bytes.
+    /// Callers must discard any accumulated results when consensus fails.
+    pub(crate) fn visit_consensus_records(
+        &self,
+        table_id: u32,
+        mut visit: impl FnMut(&[u8]),
+    ) -> bool {
+        if self
+            .table_id_conflicts
+            .iter()
+            .any(|group| group.table_ids.contains(&table_id))
+        {
+            return false;
+        }
+        let Some(groups) = self.table_candidate_groups.get(&table_id) else {
+            return true;
+        };
+        for group in groups {
+            let Some((first, rest)) = group.candidates.split_first() else {
+                return false;
+            };
+            let page = first.table_page();
+            let count = page.record_count();
+            if rest
+                .iter()
+                .any(|candidate| candidate.table_page().record_count() != count)
+            {
+                return false;
+            }
+            for slot in 0..count {
+                let first = page.record(slot).ok().map(|record| record.bytes());
+                if rest.iter().any(|candidate| {
+                    candidate
+                        .table_page()
+                        .record(slot)
+                        .ok()
+                        .map(|record| record.bytes())
+                        != first
+                }) {
+                    return false;
+                }
+                if let Some(bytes) = first {
+                    visit(bytes);
+                }
+            }
+        }
+        true
+    }
+
     /// Create an owned, table-specific scan view without rereading the store.
     pub fn for_table(
         &self,

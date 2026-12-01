@@ -32,6 +32,8 @@ mod enterprise_table_scan;
 mod financial_statements;
 mod fkgraph;
 mod index_root_map;
+mod journal_documents;
+mod journal_names;
 mod lineitem;
 mod long_value_ref;
 mod materialized_account;
@@ -119,8 +121,10 @@ pub use enterprise24_accounting_pipeline::{
     Enterprise24AccountingPipelineResult, Enterprise24PartialPolicyStatus,
     Enterprise24PartialRecord, Enterprise24PartialRecordCandidate,
     Enterprise24PartialTableCoverage, Enterprise24PartialTablePolicy, Enterprise24PartialTableRows,
-    Enterprise24TableCoverageExpectation, build_enterprise24_accounting_pipeline,
+    Enterprise24TableCoverageExpectation, GeneralJournalMetadata,
+    build_enterprise24_accounting_pipeline,
     build_enterprise24_accounting_pipeline_with_general_journal_header_witnesses,
+    build_enterprise24_accounting_pipeline_with_journal_context,
     collect_enterprise24_bill_header_master_witnesses, collect_enterprise24_bill_table_rows,
     collect_enterprise24_bill_table_rows_with_context,
     collect_enterprise24_bill_table_rows_with_lifecycle_schema,
@@ -151,6 +155,8 @@ pub use index_root_map::{
     AmbiguousOwnerObjectId, IndexRoot, IndexRootMap, InvalidIndexRoot, OrphanIndexRoot,
     TableIndexRoots,
 };
+pub use journal_documents::GeneralJournalHeaderIndex;
+pub use journal_names::{GeneralJournalNameIndex, JournalNameKind};
 pub use lineitem::{
     AmountType, DATE_EPOCH_DAYS_BEFORE_UNIX, LineItem, LineItemError, iter_lineitems,
     iter_lineitems_with_attribution,

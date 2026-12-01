@@ -402,7 +402,7 @@ fn general_ledger_csv_output(
     validate_general_ledger_output(report, zero_activity)?;
     metadata.validate()?;
     let mut out = String::from(
-        "entity_id,as_of_day,posting_day,transaction_id,posting_id,account_id,account_number,account_name,account_full_name,account_display_name,parent_account_id,account_type,quickbooks_classification,active,activity,debit_cents,debit,credit_cents,credit,net_cents,net,transaction_type,memo,source_row,page_number,slot_number,decoder,source_file,parser_version,generated_at\n",
+        "entity_id,as_of_day,posting_day,transaction_id,posting_id,account_id,account_number,account_name,account_full_name,account_display_name,parent_account_id,account_type,quickbooks_classification,active,activity,debit_cents,debit,credit_cents,credit,net_cents,net,transaction_type,memo,source_row,page_number,slot_number,decoder,source_file,parser_version,generated_at,name,document_number\n",
     );
     let account_full_names = account_full_names_with_catalog(
         account_catalog,
@@ -480,6 +480,8 @@ fn general_ledger_csv_output(
                 Some(metadata.source_file.as_str()),
                 Some(metadata.parser_version.as_str()),
                 Some(metadata.generated_at.as_str()),
+                posting.name.as_deref(),
+                posting.document_number.as_deref(),
             ],
         );
     }
@@ -632,6 +634,12 @@ fn general_ledger_json_output(
             posting.transaction_type.as_deref(),
         );
         json_key_optional_string(&mut out, "memo", posting.memo.as_deref());
+        json_key_optional_string(&mut out, "name", posting.name.as_deref());
+        json_key_optional_string(
+            &mut out,
+            "document_number",
+            posting.document_number.as_deref(),
+        );
         out.push_str(",\"provenance\":{");
         json_key_string_no_prefix(&mut out, "source_row", &posting.provenance.source_row);
         json_key_optional_number(
@@ -1140,10 +1148,23 @@ fn create_schema(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
             entity_id TEXT NOT NULL, as_of_day INTEGER NOT NULL, posting_id TEXT NOT NULL, transaction_id TEXT NOT NULL,\
             posting_day INTEGER NOT NULL, account_id TEXT NOT NULL, debit_cents INTEGER, credit_cents INTEGER, net_cents INTEGER NOT NULL,\
             transaction_type TEXT, memo TEXT, source_row TEXT NOT NULL, page_number INTEGER, slot_number INTEGER, decoder TEXT NOT NULL,\
+            name TEXT, document_number TEXT,\
             PRIMARY KEY (entity_id, as_of_day, posting_id)\
         ) STRICT;")?;
     migrate_accounts_schema(transaction)?;
-    migrate_trial_balance_policy_schema(transaction)
+    migrate_trial_balance_policy_schema(transaction)?;
+    let columns = transaction
+        .prepare("PRAGMA table_info(general_ledger_entries)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for column in ["name", "document_number"] {
+        if !columns.iter().any(|name| name == column) {
+            transaction.execute_batch(&format!(
+                "ALTER TABLE general_ledger_entries ADD COLUMN {column} TEXT"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// Upgrades the original two-valued accounts table without reinterpreting its
@@ -1286,7 +1307,31 @@ fn write_general_ledger(
             account_full_name(account_full_names, entry.account)?,
             &account_display_name(account_display_names, entry.account)?,
         )?;
-        transaction.execute("INSERT INTO general_ledger_entries(entity_id,as_of_day,posting_id,transaction_id,posting_day,account_id,debit_cents,credit_cents,net_cents,transaction_type,memo,source_row,page_number,slot_number,decoder) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![metadata.entity_id, report.as_of, posting.id.as_str(), posting.transaction_id.as_str(), posting.date, entry.account.id.as_str(), display_debit_minor_units(posting), posting.credit_minor_units(), posting.signed_minor_units, posting.transaction_type, posting.memo, posting.provenance.source_row, posting.provenance.page_number, posting.provenance.slot_number, posting.provenance.decoder])?;
+        transaction.execute(
+            "INSERT INTO general_ledger_entries(entity_id,as_of_day,posting_id,transaction_id,\
+             posting_day,account_id,debit_cents,credit_cents,net_cents,transaction_type,memo,\
+             source_row,page_number,slot_number,decoder,name,document_number) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                metadata.entity_id,
+                report.as_of,
+                posting.id.as_str(),
+                posting.transaction_id.as_str(),
+                posting.date,
+                entry.account.id.as_str(),
+                display_debit_minor_units(posting),
+                posting.credit_minor_units(),
+                posting.signed_minor_units,
+                posting.transaction_type,
+                posting.memo,
+                posting.provenance.source_row,
+                posting.provenance.page_number,
+                posting.provenance.slot_number,
+                posting.provenance.decoder,
+                posting.name,
+                posting.document_number
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1323,6 +1368,8 @@ struct DisplayPosting<'a> {
     provenance: &'a openqbw::PostingProvenance,
     transaction_type: &'a Option<String>,
     memo: &'a Option<String>,
+    name: &'a Option<String>,
+    document_number: &'a Option<String>,
     zero_activity: bool,
 }
 impl DisplayPosting<'_> {
@@ -1355,6 +1402,8 @@ fn report_rows<'a>(
                     provenance: &p.provenance,
                     transaction_type: &p.transaction_type,
                     memo: &p.memo,
+                    name: &p.name,
+                    document_number: &p.document_number,
                     zero_activity: false,
                 },
             }
@@ -1373,6 +1422,8 @@ fn report_rows<'a>(
                     provenance: &p.provenance,
                     transaction_type: &p.transaction_type,
                     memo: &p.memo,
+                    name: &p.name,
+                    document_number: &p.document_number,
                     zero_activity: true,
                 },
             }
@@ -1705,8 +1756,120 @@ mod tests {
                     .unwrap(),
                 transaction_type: Some("Check".into()),
                 memo: Some("SAMPLE zero activity".into()),
+                name: None,
+                document_number: None,
             },
         }
+    }
+
+    #[test]
+    fn journal_text_round_trips_for_monetary_and_zero_activity_rows() {
+        let (_, mut gl) = reports();
+        let mut zero = zero_entry(&gl);
+        let named = &mut gl.entries[1].posting;
+        named.transaction_type = Some("General Journal".into());
+        named.name = Some("SAMPLE, \"Vendor\"".into());
+        named.document_number = Some("0007".into());
+        zero.activity.transaction_type = Some("General Journal".into());
+        zero.activity.name = Some("SAMPLE Customer".into());
+        zero.activity.document_number = Some("GJ-009".into());
+        let zeros = [zero];
+
+        let csv = general_ledger_csv_with_zero_activity(&gl, &metadata(), &[], &zeros).unwrap();
+        assert!(
+            csv.lines()
+                .next()
+                .unwrap()
+                .ends_with(",generated_at,name,document_number")
+        );
+        assert!(csv.contains(",General Journal,\"line\nbreak\","));
+        assert!(csv.contains("Z,\"SAMPLE, \"\"Vendor\"\"\",0007\n"));
+        assert!(csv.contains(",General Journal,SAMPLE zero activity,"));
+        assert!(csv.contains("Z,SAMPLE Customer,GJ-009\n"));
+        assert!(csv.contains("Z,,\n"));
+        let json = general_ledger_json_with_zero_activity(&gl, &metadata(), &[], &zeros).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        write_sqlite_with_zero_activity(
+            &mut db,
+            &metadata(),
+            ReportBundle {
+                trial_balance: None,
+                general_ledger: Some(&gl),
+            },
+            &[],
+            &zeros,
+        )
+        .unwrap();
+        for (id, name, number, memo) in [
+            (
+                "post-1",
+                Some("SAMPLE, \"Vendor\""),
+                Some("0007"),
+                Some("line\nbreak"),
+            ),
+            ("post-2", None, None, None),
+            (
+                "zero-line",
+                Some("SAMPLE Customer"),
+                Some("GJ-009"),
+                Some("SAMPLE zero activity"),
+            ),
+        ] {
+            let read_text = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            };
+            let expected = (
+                name.map(str::to_owned),
+                number.map(str::to_owned),
+                memo.map(str::to_owned),
+            );
+            let stored = db.query_row("SELECT name,document_number,memo FROM general_ledger_entries WHERE posting_id=?1", [id], read_text).unwrap();
+            assert_eq!(stored, expected);
+            let encoded = db
+                .query_row(
+                    "SELECT value->>'$.name',value->>'$.document_number',value->>'$.memo'
+                 FROM json_each(?1, '$.entries') WHERE value->>'$.posting_id'=?2
+                 AND json_type(value, '$.name') IN ('text','null')
+                 AND json_type(value, '$.document_number') IN ('text','null')
+                 AND json_type(value, '$.memo') IN ('text','null')",
+                    params![json, id],
+                    read_text,
+                )
+                .unwrap();
+            assert_eq!(encoded, expected);
+        }
+    }
+
+    #[test]
+    fn sqlite_adds_line_text_columns_to_existing_gl_without_backfilling() {
+        let (_, gl) = reports();
+        let bundle = ReportBundle {
+            trial_balance: None,
+            general_ledger: Some(&gl),
+        };
+        let mut db = Connection::open_in_memory().unwrap();
+        write_sqlite(&mut db, &metadata(), bundle).unwrap();
+        db.execute_batch(
+            "ALTER TABLE general_ledger_entries DROP COLUMN name;
+             ALTER TABLE general_ledger_entries DROP COLUMN document_number;",
+        )
+        .unwrap();
+        let mut other = metadata();
+        other.entity_id = "sample-other".into();
+        write_sqlite(&mut db, &other, bundle).unwrap();
+        let original: i64 = db
+            .query_row(
+                "SELECT count(*) FROM general_ledger_entries
+             WHERE entity_id=?1 AND name IS NULL AND document_number IS NULL",
+                [metadata().entity_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(original, 2);
     }
 
     #[test]

@@ -381,6 +381,10 @@ pub struct Posting {
     pub transaction_type: Option<String>,
     /// Optional source memo, retained for General Ledger display.
     pub memo: Option<String>,
+    /// QuickBooks display name associated with this posting line, when resolved.
+    pub name: Option<String>,
+    /// Document/reference number exactly as recorded, including leading zeros.
+    pub document_number: Option<String>,
 }
 
 impl Posting {
@@ -407,6 +411,8 @@ impl Posting {
             provenance,
             transaction_type,
             memo,
+            name: None,
+            document_number: None,
         }
     }
 
@@ -443,6 +449,10 @@ pub struct ZeroActivity {
     pub transaction_type: Option<String>,
     /// Source memo, when established by the decoder.
     pub memo: Option<String>,
+    /// QuickBooks display name associated with this activity line, when resolved.
+    pub name: Option<String>,
+    /// Document/reference number exactly as recorded, including leading zeros.
+    pub document_number: Option<String>,
 }
 
 /// A zero-amount activity entry paired with its normalized account.

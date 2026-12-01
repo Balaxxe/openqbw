@@ -457,6 +457,8 @@ mod tests {
             provenance: PostingProvenance::new(key, None, None, "synthetic").unwrap(),
             transaction_type: None,
             memo: None,
+            name: None,
+            document_number: None,
         }
     }
 
