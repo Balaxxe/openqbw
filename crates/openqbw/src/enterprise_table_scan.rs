@@ -429,14 +429,14 @@ pub enum EnterpriseTableScanError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use opensqlany::{MATERIALIZED_TABLE_PAGE_LEN, PageStore, permute_sector_in_place};
 
     use super::*;
 
     const HIGH_WORD: u16 = 0x019f;
 
-    fn page(
+    pub(crate) fn page(
         page_key: u32,
         table_id: u32,
         slots: &[Option<u16>],
@@ -472,7 +472,7 @@ mod tests {
         page[0xff8..0xffc].copy_from_slice(&header_0c);
     }
 
-    fn raw(
+    pub(crate) fn raw(
         mut materialized: [u8; MATERIALIZED_TABLE_PAGE_LEN],
         key: u32,
     ) -> [u8; MATERIALIZED_TABLE_PAGE_LEN] {

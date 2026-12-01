@@ -305,7 +305,7 @@ pub(crate) fn synthetic_vendor_index(id: u32, name: &str) -> GeneralJournalNameI
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -332,6 +332,10 @@ mod tests {
         assert!(!extra.completes(&primary, expected));
         assert!(!Coverage { pages: 2, rows: 1 }.is_deficit_of(expected));
         assert!(!Coverage { pages: 1, rows: 3 }.is_deficit_of(expected));
+    }
+
+    pub(crate) fn sample_vendor(id: u32, label: &[u8]) -> Vec<u8> {
+        list_row(&NAME_TABLES[1], id, 0x20, label, [0, 0, 0])
     }
 
     fn list_row(table: &NameTable, id: u32, map: u8, label: &[u8], flags: [u8; 3]) -> Vec<u8> {

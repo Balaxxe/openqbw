@@ -3653,6 +3653,9 @@ pub enum Enterprise24AccountingPipelineError {
 }
 
 #[cfg(test)]
+mod journal_store_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Account, AccountType};
@@ -3686,7 +3689,7 @@ mod tests {
         );
     }
 
-    fn partial(integer: i64) -> PartialDecodedRow {
+    pub(super) fn partial(integer: i64) -> PartialDecodedRow {
         PartialDecodedRow {
             declared_size: 4,
             flags: 0,

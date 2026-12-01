@@ -204,7 +204,7 @@ pub(crate) fn synthetic_header_text(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn layout() -> Vec<(u16, usize, bool)> {
@@ -227,7 +227,7 @@ mod tests {
             .collect()
     }
 
-    fn sample(number: Option<&[u8]>, memo_flag: u8) -> Vec<u8> {
+    pub(crate) fn sample(number: Option<&[u8]>, memo_flag: u8) -> Vec<u8> {
         // Present nullable fields: date, vendor, write count and memo.
         // Set the document bit independently of the numeric part.
         let mut bytes = vec![0, 0, 0x40, 1, 0xa4, 0x02, 0];
