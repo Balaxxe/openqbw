@@ -7,6 +7,14 @@
 
 use thiserror::Error;
 
+#[path = "general_journal_line_details.rs"]
+mod line_details;
+#[cfg(test)]
+pub(crate) use line_details::synthetic_journal_detail_line;
+pub(crate) use line_details::{
+    decode_general_journal_line_details, decode_journal_text, take_journal_text,
+};
+
 use crate::materialized_numeric::{MaterializedPostingCents, MaterializedPostingCentsError};
 
 /// Observed flags byte shared by the controlled General Journal row shapes.

@@ -1075,12 +1075,12 @@ impl Iterator for SysColumnIter<'_> {
 impl FusedIterator for SysColumnIter<'_> {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build an exact self-length-delimited catalog row.
     #[allow(clippy::too_many_arguments)]
-    fn synth_row(
+    pub(crate) fn synth_row(
         name: &str,
         owner: u32,
         col_id: u32,
@@ -1108,7 +1108,7 @@ mod tests {
         v
     }
 
-    fn with_post_name_bytes(mut row: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+    pub(crate) fn with_post_name_bytes(mut row: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
         let tag_at = row.len() - SYSCOLUMN_TAG.len();
         row.splice(tag_at..tag_at, bytes.iter().copied());
         let row_len = row.len() as u32;
@@ -1116,7 +1116,7 @@ mod tests {
         row
     }
 
-    fn with_flags(mut row: Vec<u8>, flags: u8) -> Vec<u8> {
+    pub(crate) fn with_flags(mut row: Vec<u8>, flags: u8) -> Vec<u8> {
         let len = u32::from_le_bytes(row[..ROW_LEN_BYTES].try_into().unwrap());
         let header = (len & 0x00ff_ffff) | (u32::from(flags) << 24);
         row[..ROW_LEN_BYTES].copy_from_slice(&header.to_le_bytes());

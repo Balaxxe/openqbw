@@ -1210,7 +1210,7 @@ impl Iterator for SysTableIter<'_> {
 impl FusedIterator for SysTableIter<'_> {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ap_encode_with_bv(plain: &[u8], pn: u64, bv: u8) -> Vec<u8> {
@@ -1239,7 +1239,13 @@ mod tests {
     }
 
     /// Build a complete modern SYSTABLE physical row.
-    fn synth_row(tid: u32, object_id: u64, flags: u8, magic: [u8; 4], name: &str) -> Vec<u8> {
+    pub(crate) fn synth_row(
+        tid: u32,
+        object_id: u64,
+        flags: u8,
+        magic: [u8; 4],
+        name: &str,
+    ) -> Vec<u8> {
         let mut out = vec![0u8; PHYSICAL_PREFIX_LEN];
         out[4..8].copy_from_slice(&tid.to_le_bytes());
         out.extend_from_slice(&[0x05, 0x00, 0x00, 0x00]);

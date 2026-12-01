@@ -1225,7 +1225,7 @@ type RecordLocation = (u64, u16);
 
 /// A payload-free continuation. Its resolver key becomes a page reference
 /// only after the table-local destination is independently retained below.
-fn forwarding_locator(bytes: &[u8]) -> Option<RecordLocation> {
+pub(crate) fn forwarding_locator(bytes: &[u8]) -> Option<RecordLocation> {
     let segment = opensqlany::parse_row_segment(bytes).ok()?;
     if bytes.len() != 9 || segment.declared_len() != bytes.len() || segment.flags() != 0x44 {
         return None;
@@ -1638,6 +1638,10 @@ pub struct Enterprise24AccountingCoverageDiagnostics {
     pub normalized_postings: u64,
     /// Number of closed non-posting dispositions.
     pub excluded_postings: u64,
+    /// Reportable journal lines with an unsupported or unresolved document number or memo.
+    pub journal_details_unavailable: u64,
+    /// Reportable journal lines with an unconfirmed name role or unresolved name reference.
+    pub journal_names_unresolved: u64,
     /// Fail-closed reasons, deliberately free of application-row contents.
     pub blockers: Vec<Enterprise24AccountingPipelineBlocker>,
 }
@@ -1698,6 +1702,8 @@ pub struct Enterprise24AccountingPipelineResult {
 
 /// Normalize consensus-resolved partial tables into a ledger when and only
 /// when every required family passes its evidence gates.
+/// Use [`build_enterprise24_accounting_pipeline_with_journal_context`] to
+/// resolve journal name references and document numbers stored on headers.
 pub fn build_enterprise24_accounting_pipeline(
     snapshot: SourceSnapshotId,
     catalog_columns: &[SysColumn],
@@ -1716,6 +1722,8 @@ pub fn build_enterprise24_accounting_pipeline(
 }
 
 /// Builds the accounting pipeline with consensus table-3076 header context.
+/// These witnesses classify journal carriers. Display-name and document
+/// lookups are supplied separately by [`GeneralJournalMetadata`].
 pub fn build_enterprise24_accounting_pipeline_with_general_journal_header_witnesses(
     snapshot: SourceSnapshotId,
     catalog_columns: &[SysColumn],
@@ -1723,6 +1731,50 @@ pub fn build_enterprise24_accounting_pipeline_with_general_journal_header_witnes
     posting_rows: &[Enterprise24PartialTableRows],
     schemas: &BTreeMap<u32, RowSchema>,
     general_journal_header_witnesses: &[GeneralJournalHeaderMetadataWitness],
+) -> Enterprise24AccountingPipelineResult {
+    build_enterprise24_accounting_pipeline_with_journal_context(
+        snapshot,
+        catalog_columns,
+        account_rows,
+        posting_rows,
+        schemas,
+        general_journal_header_witnesses,
+        &GeneralJournalMetadata::default(),
+    )
+}
+
+/// Descriptive lookups from one snapshot's journal headers and name lists.
+#[derive(Default)]
+pub struct GeneralJournalMetadata {
+    names: crate::GeneralJournalNameIndex,
+    headers: crate::GeneralJournalHeaderIndex,
+}
+
+impl GeneralJournalMetadata {
+    /// Reads the metadata from the same scan and catalogs used to select the posting lines.
+    pub fn from_store(
+        store: &opensqlany::PageStore,
+        key: crate::EnterprisePageTransformKey,
+        scan: &crate::EnterpriseTableStoreScan,
+        tables: &crate::MaterializedSysTableCollection,
+        columns: &[SysColumn],
+    ) -> Self {
+        Self {
+            names: crate::GeneralJournalNameIndex::from_store(store, key, scan, tables, columns),
+            headers: crate::GeneralJournalHeaderIndex::from_scan(scan, tables, columns),
+        }
+    }
+}
+
+/// Builds the ledger with journal metadata and header witnesses from the same snapshot.
+pub fn build_enterprise24_accounting_pipeline_with_journal_context(
+    snapshot: SourceSnapshotId,
+    catalog_columns: &[SysColumn],
+    account_rows: &Enterprise24PartialTableRows,
+    posting_rows: &[Enterprise24PartialTableRows],
+    schemas: &BTreeMap<u32, RowSchema>,
+    general_journal_header_witnesses: &[GeneralJournalHeaderMetadataWitness],
+    journal_metadata: &GeneralJournalMetadata,
 ) -> Enterprise24AccountingPipelineResult {
     let mut diagnostics = Enterprise24AccountingCoverageDiagnostics::default();
     if validate_enterprise24_r21_schema_manifest(catalog_columns).is_err() {
@@ -1910,6 +1962,8 @@ pub fn build_enterprise24_accounting_pipeline_with_general_journal_header_witnes
                     record,
                     &identity_map,
                     rows.policy.version,
+                    journal_metadata,
+                    &mut diagnostics,
                 ) {
                     Ok(PostingDisposition::Posting(posting)) => {
                         diagnostics.normalized_postings += 1;
@@ -3330,6 +3384,8 @@ fn normalized_general_journal_disposition(
     record: &Enterprise24PartialRecord,
     identity_map: &BTreeMap<u32, AccountId>,
     decoder: &str,
+    metadata: &GeneralJournalMetadata,
+    diagnostics: &mut Enterprise24AccountingCoverageDiagnostics,
 ) -> Result<PostingDisposition, NormalizationFailure> {
     let table = Enterprise24AccountingTable::GeneralJournalLine;
     let adaptation = match carrier {
@@ -3368,7 +3424,71 @@ fn normalized_general_journal_disposition(
             .into());
         }
     };
-    normalized_disposition(table, record, adaptation, identity_map, decoder)
+    let mut result = normalized_disposition(table, record, adaptation, identity_map, decoder)?;
+    enrich_journal_disposition(&mut result, &record.bytes, metadata, diagnostics);
+    Ok(result)
+}
+
+fn enrich_journal_disposition(
+    disposition: &mut PostingDisposition,
+    record: &[u8],
+    metadata: &GeneralJournalMetadata,
+    diagnostics: &mut Enterprise24AccountingCoverageDiagnostics,
+) {
+    let (name, document_number, memo) = match disposition {
+        PostingDisposition::Posting(row) => {
+            (&mut row.name, &mut row.document_number, &mut row.memo)
+        }
+        PostingDisposition::Excluded(exclusion) => {
+            let Some(row) = exclusion.zero_activity_mut() else {
+                return;
+            };
+            (&mut row.name, &mut row.document_number, &mut row.memo)
+        }
+    };
+    let Some(details) =
+        crate::materialized_general_journal_posting::decode_general_journal_line_details(record)
+    else {
+        diagnostics.journal_details_unavailable += 1;
+        return;
+    };
+    if details.name_unavailable {
+        diagnostics.journal_names_unresolved += 1;
+    } else if let Some((kind, id)) = details.name_reference {
+        match metadata.names.resolve(kind, id) {
+            Some(display_name) => *name = Some(display_name.to_owned()),
+            None => diagnostics.journal_names_unresolved += 1,
+        }
+    }
+    let master = details.master_record_number;
+    let date = details.date_raw;
+    let number = journal_text_with_fallback(
+        details.document_number,
+        details.document_number_unavailable,
+        || metadata.headers.document_number(master, date),
+    );
+    let description = journal_text_with_fallback(details.memo, details.memo_unavailable, || {
+        metadata.headers.memo(master, date)
+    });
+    diagnostics.journal_details_unavailable += u64::from(number.is_none() || description.is_none());
+    *document_number = number.flatten();
+    *memo = description.flatten();
+}
+
+// Only a physically absent line field inherits the posted header's value.
+// An explicit empty string stays empty; unreadable data stays unconfirmed.
+fn journal_text_with_fallback<'a>(
+    line: Option<String>,
+    unreadable: bool,
+    header: impl FnOnce() -> Option<Option<&'a str>>,
+) -> Option<Option<String>> {
+    if unreadable {
+        return None;
+    }
+    match line {
+        Some(text) => Some(Some(text)),
+        None => header().map(|field| field.map(str::to_owned)),
+    }
 }
 
 fn posting_provenance(
@@ -3491,6 +3611,8 @@ fn normalized_disposition(
                         current_state: CurrentState::Current,
                         provenance,
                         transaction_type: Some(transaction_type.source_label().to_owned()),
+                        name: None,
+                        document_number: None,
                         memo: None,
                     })
                     .into());
@@ -3531,6 +3653,9 @@ pub enum Enterprise24AccountingPipelineError {
 }
 
 #[cfg(test)]
+mod journal_store_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Account, AccountType};
@@ -3564,7 +3689,7 @@ mod tests {
         );
     }
 
-    fn partial(integer: i64) -> PartialDecodedRow {
+    pub(super) fn partial(integer: i64) -> PartialDecodedRow {
         PartialDecodedRow {
             declared_size: 4,
             flags: 0,
@@ -4880,6 +5005,163 @@ mod tests {
     }
 
     #[test]
+    fn journal_metadata_follows_individual_financial_and_zero_lines() {
+        use crate::materialized_general_journal_posting::synthetic_journal_detail_line;
+
+        let date = crate::MaterializedPostingDate::from_ymd(2003, 4, 5).unwrap();
+        let metadata = GeneralJournalMetadata {
+            names: crate::journal_names::synthetic_vendor_index(7, "Sample supplier"),
+            ..Default::default()
+        };
+        let accounts = BTreeMap::from([(11, AccountId::new("sample-account").unwrap())]);
+        let inputs = [
+            (101, "Debit description", Some(7), &[1, 0xbf, 7][..]),
+            (102, "Credit description", None, &[1, 0x3f, 7][..]),
+            (103, "Zero description", Some(7), &[0, 0x81][..]),
+        ];
+        let records = inputs.map(|(id, memo, vendor, amount)| {
+            synthetic_journal_detail_line(
+                id,
+                100,
+                11,
+                date.raw_bits(),
+                Some(b"0-A5"),
+                Some(memo.as_bytes()),
+                vendor,
+                amount,
+            )
+        });
+        let carriers =
+            classify_materialized_general_journal_rows_with_header_witnesses(&records, &[])
+                .unwrap();
+        let mut diagnostics = Enterprise24AccountingCoverageDiagnostics::default();
+        for ((bytes, carrier), (id, expected_memo, vendor, amount)) in
+            records.into_iter().zip(carriers).zip(inputs)
+        {
+            let record = Enterprise24PartialRecord {
+                raw_page_number: 2,
+                record_id: id as u16,
+                bytes,
+                partial: partial(1),
+            };
+            let disposition = normalized_general_journal_disposition(
+                &carrier,
+                &record,
+                &accounts,
+                "sample-decoder",
+                &metadata,
+                &mut diagnostics,
+            )
+            .unwrap();
+            let (document, name, memo) = match &disposition {
+                PostingDisposition::Posting(row) => {
+                    assert_ne!(amount, &[0, 0x81]);
+                    (&row.document_number, &row.name, &row.memo)
+                }
+                PostingDisposition::Excluded(exclusion) => {
+                    assert_eq!(amount, &[0, 0x81]);
+                    let row = exclusion.zero_activity().unwrap();
+                    (&row.document_number, &row.name, &row.memo)
+                }
+            };
+            assert_eq!(document.as_deref(), Some("0-A5"));
+            assert_eq!(name.as_deref(), vendor.map(|_| "Sample supplier"));
+            assert_eq!(memo.as_deref(), Some(expected_memo));
+        }
+        assert_eq!(diagnostics.journal_details_unavailable, 0);
+        assert_eq!(diagnostics.journal_names_unresolved, 0);
+    }
+
+    #[test]
+    fn journal_text_uses_its_own_header_only_for_absent_line_fields() {
+        use crate::materialized_general_journal_posting::synthetic_journal_detail_line;
+
+        let date = crate::MaterializedPostingDate::from_ymd(2003, 4, 5).unwrap();
+        let metadata = GeneralJournalMetadata {
+            headers: crate::journal_documents::synthetic_header_text(
+                100,
+                date.raw_bits(),
+                Some("HEAD-02"),
+                Some("Header description"),
+            ),
+            ..Default::default()
+        };
+        let accounts = BTreeMap::from([(11, AccountId::new("sample-account").unwrap())]);
+        for (master, stored, stored_memo, expected, expected_memo, unavailable) in [
+            (
+                100,
+                Some(&b"L-01"[..]),
+                Some(&b"Own memo"[..]),
+                Some("L-01"),
+                Some("Own memo"),
+                0,
+            ),
+            (100, Some(&b""[..]), Some(&b""[..]), Some(""), Some(""), 0),
+            (
+                100,
+                None,
+                None,
+                Some("HEAD-02"),
+                Some("Header description"),
+                0,
+            ),
+            (101, None, None, None, None, 1),
+            (
+                100,
+                Some(&b"\x81"[..]),
+                Some(&b"Own memo"[..]),
+                None,
+                Some("Own memo"),
+                1,
+            ),
+            (100, None, Some(&b"\x81"[..]), Some("HEAD-02"), None, 1),
+        ] {
+            let record = Enterprise24PartialRecord {
+                raw_page_number: 2,
+                record_id: 1,
+                bytes: synthetic_journal_detail_line(
+                    102,
+                    master,
+                    11,
+                    date.raw_bits(),
+                    stored,
+                    stored_memo,
+                    Some(9),
+                    &[0, 0x81],
+                ),
+                partial: partial(1),
+            };
+            let mut line = normalized_disposition(
+                Enterprise24AccountingTable::GeneralJournalLine,
+                &record,
+                EnterprisePostingAdaptation::Excluded(
+                    EnterprisePostingExclusion::CanonicalZeroAmount {
+                        target_id: 102,
+                        transaction_id: master.into(),
+                        account_id: 11,
+                        transaction_date: date.accounting_date(),
+                        transaction_type: crate::EnterprisePostingTransactionType::GeneralJournal,
+                    },
+                ),
+                &accounts,
+                "sample-decoder",
+            )
+            .unwrap();
+            let mut diagnostics = Enterprise24AccountingCoverageDiagnostics::default();
+            enrich_journal_disposition(&mut line, &record.bytes, &metadata, &mut diagnostics);
+            let PostingDisposition::Excluded(exclusion) = line else {
+                panic!("expected a zero line")
+            };
+            let row = exclusion.zero_activity().unwrap();
+            assert_eq!(row.document_number.as_deref(), expected);
+            assert_eq!(row.memo.as_deref(), expected_memo);
+            assert!(row.name.is_none());
+            assert_eq!(diagnostics.journal_names_unresolved, 1);
+            assert_eq!(diagnostics.journal_details_unavailable, unavailable);
+        }
+    }
+
+    #[test]
     fn general_journal_zero_activity_uses_pipeline_normalization_and_lifecycle() {
         let date = crate::MaterializedPostingDate::from_ymd(2001, 1, 2).unwrap();
         let day = date.accounting_date();
@@ -4949,6 +5231,8 @@ mod tests {
                         record,
                         &identities,
                         "sample-journal-decoder",
+                        &GeneralJournalMetadata::default(),
+                        &mut Enterprise24AccountingCoverageDiagnostics::default(),
                     )
                     .unwrap()
                 })
