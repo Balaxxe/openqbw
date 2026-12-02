@@ -1646,6 +1646,10 @@ pub struct Enterprise24AccountingCoverageDiagnostics {
     pub bill_details_unavailable: u64,
     /// Reportable bill-family lines whose vendor could not be established.
     pub bill_names_unresolved: u64,
+    /// Reportable Deposit or Check lines with an unverified document number or memo.
+    pub bank_details_unavailable: u64,
+    /// Reportable Deposit or Check lines whose name reference could not be established.
+    pub bank_names_unresolved: u64,
     /// Fail-closed reasons, deliberately free of application-row contents.
     pub blockers: Vec<Enterprise24AccountingPipelineBlocker>,
 }
@@ -1754,6 +1758,8 @@ pub struct PostingMetadata {
     headers: crate::GeneralJournalHeaderIndex,
     bill_headers: crate::bill_documents::BillHeaderIndex,
     bill_lines: crate::bill_line_index::BillLineIndex,
+    bank_lines: crate::bank_line_index::BankLineIndex,
+    check_headers: crate::check_documents::CheckHeaderIndex,
 }
 
 impl PostingMetadata {
@@ -1770,6 +1776,10 @@ impl PostingMetadata {
             headers: crate::GeneralJournalHeaderIndex::from_scan(scan, tables, columns),
             bill_headers: crate::bill_documents::BillHeaderIndex::from_scan(scan, tables, columns),
             bill_lines: crate::bill_line_index::BillLineIndex::from_scan(scan, tables, columns),
+            bank_lines: crate::bank_line_index::BankLineIndex::from_scan(scan, tables, columns),
+            check_headers: crate::check_documents::CheckHeaderIndex::from_scan(
+                scan, tables, columns,
+            ),
         }
     }
 }
@@ -2000,7 +2010,15 @@ pub fn build_enterprise24_accounting_pipeline_with_metadata(
             diagnostics.posting_candidates += rows.records.len() as u64;
             match selected {
                 Ok(selected) => {
-                    for disposition in selected {
+                    // Both Check strategies retain one disposition per input slot, in order.
+                    for (record, mut disposition) in rows.records.iter().zip(selected) {
+                        enrich_bank_disposition(
+                            table,
+                            record,
+                            &mut disposition,
+                            metadata,
+                            &mut diagnostics,
+                        );
                         match &disposition {
                             PostingDisposition::Posting(_) => diagnostics.normalized_postings += 1,
                             PostingDisposition::Excluded(_) => diagnostics.excluded_postings += 1,
@@ -2239,13 +2257,13 @@ pub fn build_enterprise24_accounting_pipeline_with_metadata(
                         &identity_map,
                         rows.policy.version,
                     ) {
-                        Ok(PostingDisposition::Posting(posting)) => {
-                            diagnostics.normalized_postings += 1;
-                            dispositions.push(PostingDisposition::Posting(posting));
-                        }
-                        Ok(PostingDisposition::Excluded(exclusion)) => {
-                            diagnostics.excluded_postings += 1;
-                            dispositions.push(PostingDisposition::Excluded(exclusion));
+                        Ok(mut disposition) => {
+                            enrich_bank_disposition(table, record, &mut disposition, metadata, &mut diagnostics);
+                            match &disposition {
+                                PostingDisposition::Posting(_) => diagnostics.normalized_postings += 1,
+                                PostingDisposition::Excluded(_) => diagnostics.excluded_postings += 1,
+                            }
+                            dispositions.push(disposition);
                         }
                         Err(NormalizationFailure::MissingAccountIdentity) => diagnostics.blockers.push(
                             Enterprise24AccountingPipelineBlocker::PostingAccountIdentityUnavailable {
@@ -3599,6 +3617,74 @@ fn normalized_bill_disposition(
     Ok(disposition)
 }
 
+/// Apply report fields to the selected line after the table's lifecycle checks.
+/// A structural exclusion or void companion has no report row to enrich.
+fn enrich_bank_disposition(
+    table: Enterprise24AccountingTable,
+    record: &Enterprise24PartialRecord,
+    disposition: &mut PostingDisposition,
+    metadata: &PostingMetadata,
+    diagnostics: &mut Enterprise24AccountingCoverageDiagnostics,
+) {
+    let (master, date, name, number, memo) = match disposition {
+        PostingDisposition::Posting(p) => (
+            &p.transaction_id,
+            p.date,
+            &mut p.name,
+            &mut p.document_number,
+            &mut p.memo,
+        ),
+        PostingDisposition::Excluded(e) => {
+            let Some(z) = e.zero_activity_mut() else {
+                return;
+            };
+            (
+                &z.transaction_id,
+                z.date,
+                &mut z.name,
+                &mut z.document_number,
+                &mut z.memo,
+            )
+        }
+    };
+    let line = metadata
+        .bank_lines
+        .get(table, record.raw_page_number, record.record_id);
+    let line_memo = line.and_then(|l| l.memo.as_ref().map(Option::as_deref));
+    let (document, description) = match table {
+        Enterprise24AccountingTable::DepositLine => (
+            line.and_then(|l| l.number.as_ref().map(Option::as_deref)),
+            line_memo,
+        ),
+        Enterprise24AccountingTable::CheckLine => {
+            let header = metadata.check_headers.lookup(master, date);
+            (
+                header.and_then(|h| h.document_number()),
+                match line_memo {
+                    Some(None) => header.and_then(|h| h.memo()),
+                    value => value,
+                },
+            )
+        }
+        _ => return,
+    };
+    let resolved = line.and_then(|l| l.name).and_then(|r| match r {
+        Some((kind, id)) => metadata.names.resolve(kind, id).map(Some),
+        None => Some(None),
+    });
+    diagnostics.bank_names_unresolved += u64::from(resolved.is_none());
+    diagnostics.bank_details_unavailable += u64::from(document.is_none() || description.is_none());
+    *name = resolved.flatten().map(str::to_owned);
+    *number = document.flatten().map(str::to_owned);
+    *memo = description.flatten().map(str::to_owned);
+}
+
+impl TransactionId {
+    pub(crate) fn from_enterprise24_record(master: u64) -> Self {
+        Self::new(format!("enterprise24-txn-{master}")).expect("nonempty Enterprise transaction ID")
+    }
+}
+
 fn normalized_disposition(
     table: Enterprise24AccountingTable,
     record: &Enterprise24PartialRecord,
@@ -3629,8 +3715,7 @@ fn normalized_disposition(
             let amount = DebitCreditAmount::new(side, minor_units)
                 .map_err(|_| NormalizationFailure::Other)?;
             Ok(Posting::new(
-                TransactionId::new(format!("enterprise24-txn-{}", row.transaction_id))
-                    .map_err(|_| NormalizationFailure::Other)?,
+                TransactionId::from_enterprise24_record(row.transaction_id),
                 PostingId::new(format!(
                     "enterprise24-line-{}-{}",
                     table.id(),
@@ -3689,10 +3774,7 @@ fn normalized_disposition(
                         .into());
                     }
                     return Ok(PostingExclusion::canonical_zero(crate::ZeroActivity {
-                        transaction_id: TransactionId::new(format!(
-                            "enterprise24-txn-{transaction_id}"
-                        ))
-                        .map_err(|_| NormalizationFailure::Other)?,
+                        transaction_id: TransactionId::from_enterprise24_record(transaction_id),
                         id: PostingId::new(format!("enterprise24-line-{}-{target_id}", table.id()))
                             .map_err(|_| NormalizationFailure::Other)?,
                         account_id,
@@ -3746,6 +3828,9 @@ mod journal_store_test;
 
 #[cfg(test)]
 mod bill_store_test;
+
+#[cfg(test)]
+mod bank_store_test;
 
 #[cfg(test)]
 mod tests {
@@ -3828,7 +3913,7 @@ mod tests {
         }
     }
 
-    fn check_companion_record(
+    pub(super) fn check_companion_record(
         target: u32,
         master: u32,
         length: usize,

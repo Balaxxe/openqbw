@@ -54,6 +54,43 @@ pub struct EnterpriseTableIdConflict {
     pub candidates: Vec<EnterpriseMaterializedTablePage>,
 }
 
+/// Decode all physical candidates for each common slot. Missing or unreadable
+/// records invalidate the slot. The caller determines which decoded fields
+/// survive disagreement and whether any evidence remains for that slot.
+pub(crate) fn collect_consensus_slot_fields<T>(
+    groups: &[EnterpriseTablePageCandidateGroup],
+    decode: impl Fn(&[u8]) -> Option<T>,
+    reconcile: impl Fn(&mut T, T) -> bool,
+) -> BTreeMap<(u64, u16), T> {
+    let mut by_slot = BTreeMap::new();
+    for group in groups {
+        let Some((first, rest)) = group.candidates.split_first() else {
+            continue;
+        };
+        let page = first.table_page();
+        for slot in 0..page.record_count() {
+            let Ok(record) = page.record(slot) else {
+                continue;
+            };
+            let Some(mut fields) = decode(record.bytes()) else {
+                continue;
+            };
+            let agrees = rest.iter().all(|candidate| {
+                let Ok(other) = candidate.table_page().record(slot) else {
+                    return false;
+                };
+                other.bytes() == record.bytes()
+                    || decode(other.bytes())
+                        .is_some_and(|other_fields| reconcile(&mut fields, other_fields))
+            });
+            if agrees {
+                by_slot.insert((group.raw_page_number, slot), fields);
+            }
+        }
+    }
+    by_slot
+}
+
 /// Result of scanning one entire immutable page store for a physical table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnterpriseTableScan {
@@ -84,6 +121,31 @@ pub struct EnterpriseTableStoreScan {
 }
 
 impl EnterpriseTableStoreScan {
+    /// Per-slot metadata may read only the tables attested for this scan.
+    pub(crate) fn attested_line_table<'a>(
+        &self,
+        table: crate::Enterprise24AccountingTable,
+        tables: &crate::MaterializedSysTableCollection,
+        columns: &'a [crate::SysColumn],
+    ) -> Option<(
+        &[EnterpriseTablePageCandidateGroup],
+        Vec<&'a crate::SysColumn>,
+    )> {
+        let id = table.id();
+        if self
+            .table_id_conflicts
+            .iter()
+            .any(|g| g.table_ids.contains(&id))
+        {
+            return None;
+        }
+        let groups = self.table_candidate_groups.get(&id)?;
+        tables.require_unambiguous_tables(&[id]).ok()?;
+        let layout =
+            crate::enterprise24_schema_manifest::validated_table_columns(columns, id).ok()?;
+        Some((groups, layout))
+    }
+
     /// Visits physically present records once, only while every candidate
     /// agrees on the table, slot directory and complete record bytes.
     /// Callers must discard any accumulated results when consensus fails.
@@ -499,6 +561,23 @@ pub(crate) mod tests {
             .unwrap();
         }
         materialized
+    }
+
+    pub(crate) fn single_slot_candidate(
+        table: u32,
+        row: Option<&[u8]>,
+    ) -> EnterpriseMaterializedTablePage {
+        let mut bytes = page(1, table, &[row.map(|_| 0x40)]);
+        if let Some(row) = row {
+            bytes[0x40..0x40 + row.len()].copy_from_slice(row);
+        }
+        materialize_enterprise_table_page_candidates_with_key(
+            &raw(bytes, 0x019f_5a01),
+            1,
+            EnterprisePageTransformKey::from_high_word(HIGH_WORD),
+        )
+        .unwrap()
+        .remove(0)
     }
 
     #[test]
