@@ -153,15 +153,37 @@ fn validate_schema_manifest(
     manifest: &[Enterprise24R21SchemaTableManifest],
 ) -> Result<(), Enterprise24R21SchemaManifestError> {
     for expected in manifest {
+        expected.validate_columns(columns)?;
+    }
+    Ok(())
+}
+
+/// Return the supported columns for one descriptive lookup in catalog order.
+pub(crate) fn validated_table_columns(
+    columns: &[SysColumn],
+    table_id: u32,
+) -> Result<Vec<&SysColumn>, Enterprise24R21SchemaManifestError> {
+    ENTERPRISE24_R21_SCHEMA_MANIFEST
+        .iter()
+        .find(|table| table.table_id == table_id)
+        .ok_or(Enterprise24R21SchemaManifestError::TableNotInManifest { table_id })?
+        .validate_columns(columns)
+}
+
+impl Enterprise24R21SchemaTableManifest {
+    fn validate_columns<'a>(
+        &self,
+        columns: &'a [SysColumn],
+    ) -> Result<Vec<&'a SysColumn>, Enterprise24R21SchemaManifestError> {
         let mut table_columns: Vec<_> = columns
             .iter()
-            .filter(|column| column.table_id == expected.table_id)
+            .filter(|column| column.table_id == self.table_id)
             .collect();
         table_columns.sort_by_key(|column| (column.column_id, &column.name));
-        if table_columns.len() != usize::try_from(expected.column_count).expect("u32 fits usize") {
+        if table_columns.len() != usize::try_from(self.column_count).expect("u32 fits usize") {
             return Err(Enterprise24R21SchemaManifestError::ColumnCountMismatch {
-                table_id: expected.table_id,
-                expected: expected.column_count,
+                table_id: self.table_id,
+                expected: self.column_count,
                 actual: table_columns.len(),
             });
         }
@@ -169,22 +191,22 @@ fn validate_schema_manifest(
             let ordinal = u32::try_from(offset + 1).expect("manifest count bounds ordinal");
             if column.column_id != ordinal {
                 return Err(Enterprise24R21SchemaManifestError::OrdinalMismatch {
-                    table_id: expected.table_id,
+                    table_id: self.table_id,
                     expected: ordinal,
                     actual: column.column_id,
                 });
             }
         }
         let actual = enterprise24_r21_schema_fingerprint(&table_columns);
-        if actual != expected.canonical_fingerprint {
+        if actual != self.canonical_fingerprint {
             return Err(Enterprise24R21SchemaManifestError::FingerprintMismatch {
-                table_id: expected.table_id,
-                expected: expected.canonical_fingerprint,
+                table_id: self.table_id,
+                expected: self.canonical_fingerprint,
                 actual,
             });
         }
+        Ok(table_columns)
     }
-    Ok(())
 }
 
 fn default_envelopes_for_manifest<'a>(
