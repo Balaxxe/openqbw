@@ -19,6 +19,9 @@
 mod accounting;
 mod attribution_content;
 mod attribution_schema;
+mod bill_documents;
+mod bill_line_details;
+mod bill_line_index;
 mod bv_recovery;
 mod cindex_drec;
 mod date;
@@ -121,10 +124,11 @@ pub use enterprise24_accounting_pipeline::{
     Enterprise24AccountingPipelineResult, Enterprise24PartialPolicyStatus,
     Enterprise24PartialRecord, Enterprise24PartialRecordCandidate,
     Enterprise24PartialTableCoverage, Enterprise24PartialTablePolicy, Enterprise24PartialTableRows,
-    Enterprise24TableCoverageExpectation, GeneralJournalMetadata,
-    build_enterprise24_accounting_pipeline,
+    Enterprise24TableCoverageExpectation, PostingMetadata,
+    PostingMetadata as GeneralJournalMetadata, build_enterprise24_accounting_pipeline,
     build_enterprise24_accounting_pipeline_with_general_journal_header_witnesses,
-    build_enterprise24_accounting_pipeline_with_journal_context,
+    build_enterprise24_accounting_pipeline_with_metadata,
+    build_enterprise24_accounting_pipeline_with_metadata as build_enterprise24_accounting_pipeline_with_journal_context,
     collect_enterprise24_bill_header_master_witnesses, collect_enterprise24_bill_table_rows,
     collect_enterprise24_bill_table_rows_with_context,
     collect_enterprise24_bill_table_rows_with_lifecycle_schema,

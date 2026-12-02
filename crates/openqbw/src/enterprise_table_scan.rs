@@ -92,6 +92,16 @@ impl EnterpriseTableStoreScan {
         table_id: u32,
         mut visit: impl FnMut(&[u8]),
     ) -> bool {
+        self.visit_consensus_records_with_locations(table_id, |_, _, bytes| visit(bytes))
+    }
+
+    /// Visits agreed records with their physical positions so a caller can
+    /// verify that a forwarding reference resolves inside this table.
+    pub(crate) fn visit_consensus_records_with_locations(
+        &self,
+        table_id: u32,
+        mut visit: impl FnMut(u64, u16, &[u8]),
+    ) -> bool {
         if self
             .table_id_conflicts
             .iter()
@@ -127,7 +137,7 @@ impl EnterpriseTableStoreScan {
                     return false;
                 }
                 if let Some(bytes) = first {
-                    visit(bytes);
+                    visit(group.raw_page_number, slot, bytes);
                 }
             }
         }

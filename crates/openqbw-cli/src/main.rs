@@ -67,7 +67,7 @@ use openqbw::{
     Enterprise24R21TransformKeyResolutionError, LineItem, MaterializedPostingDate, PageAttribution,
     QuickBooksAccrualTrialBalancePolicy, SourceSnapshotId, SysIndexEntry, SysTableEntry,
     TransactionHeader, adapt_complete_schema, attest_enterprise24_r21_catalog,
-    build_enterprise24_accounting_pipeline_with_journal_context,
+    build_enterprise24_accounting_pipeline_with_metadata,
     collect_enterprise24_bill_header_master_witnesses,
     collect_enterprise24_bill_table_rows_with_context,
     collect_enterprise24_bill_table_rows_with_lifecycle_schema,
@@ -1892,21 +1892,21 @@ fn build_local_enterprise24_ledger_from_attestation(
     }
     let account_rows = account_rows.context("Enterprise account table policy missing")?;
     let snapshot = SourceSnapshotId::new(snapshot_id).context("invalid --snapshot-id")?;
-    let journal_metadata = openqbw::GeneralJournalMetadata::from_store(
+    let metadata = openqbw::PostingMetadata::from_store(
         store,
         transform_key,
         &scan,
         &tables,
         &catalog.columns,
     );
-    let mut result = build_enterprise24_accounting_pipeline_with_journal_context(
+    let mut result = build_enterprise24_accounting_pipeline_with_metadata(
         snapshot.clone(),
         &catalog.columns,
         &account_rows,
         &posting_rows,
         &schemas,
         &[],
-        &journal_metadata,
+        &metadata,
     );
     let general_journal_classification_blocked =
         result.diagnostics.blockers.iter().any(|blocker| {
@@ -1926,14 +1926,14 @@ fn build_local_enterprise24_ledger_from_attestation(
         let general_journal_header_witnesses =
             collect_enterprise24_general_journal_header_metadata_witnesses(&header_scan)
                 .context("collecting consensus General Journal header witnesses")?;
-        result = build_enterprise24_accounting_pipeline_with_journal_context(
+        result = build_enterprise24_accounting_pipeline_with_metadata(
             snapshot,
             &catalog.columns,
             &account_rows,
             &posting_rows,
             &schemas,
             &general_journal_header_witnesses,
-            &journal_metadata,
+            &metadata,
         );
     }
     if result.ledger.is_some()
@@ -1944,6 +1944,15 @@ fn build_local_enterprise24_ledger_from_attestation(
             "General Journal metadata (all dates): {} lines with unavailable details, {} unresolved name references",
             result.diagnostics.journal_details_unavailable,
             result.diagnostics.journal_names_unresolved
+        );
+    }
+    if result.ledger.is_some()
+        && (result.diagnostics.bill_details_unavailable != 0
+            || result.diagnostics.bill_names_unresolved != 0)
+    {
+        eprintln!(
+            "Bill, Credit and Bill Pmt-Check metadata (all dates): {} lines with unavailable details, {} unresolved name references",
+            result.diagnostics.bill_details_unavailable, result.diagnostics.bill_names_unresolved
         );
     }
     result.ledger.with_context(|| {
