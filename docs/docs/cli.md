@@ -383,8 +383,8 @@ supplies only the transaction metadata established by the decoder.
 The default GL continues to show nonzero financial postings. Trial balances
 and financial statements use those postings in both workflows.
 
-General Journal, Bill, vendor Credit and Bill Pmt-Check postings, including
-reportable zero-dollar lines, can carry three optional text fields. `name`
+General Journal, Bill, vendor Credit, Bill Pmt-Check, Deposit and Check postings,
+including reportable zero-dollar lines, can carry three optional text fields. `name`
 is the QuickBooks display name, `document_number` retains the original
 reference text (including leading zeros), and `memo` holds the description
 for the particular posting. Bills and vendor credits use each line's memo,
@@ -394,6 +394,13 @@ These three bill families use the vendor and document number from the posted
 transaction header. General Journals resolve the line's customer or vendor
 and can inherit an absent number or memo from the posted header for the
 same journal and date.
+
+Deposits use the name reference, document number and memo on the individual
+posting. This preserves the differences between the bank line and the
+received-from splits. Each Check posting resolves its own typed name reference,
+including splits that name a different vendor from the check header. The
+original document number comes from the posted header. Each check line uses
+its own memo, falling back to the header memo when the line memo is physically absent.
 
 A full memo can be longer than the preview in a Desktop CSV.
 Import document numbers as text in spreadsheets. Unsupported or

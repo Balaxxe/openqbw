@@ -1955,6 +1955,15 @@ fn build_local_enterprise24_ledger_from_attestation(
             result.diagnostics.bill_details_unavailable, result.diagnostics.bill_names_unresolved
         );
     }
+    if result.ledger.is_some()
+        && (result.diagnostics.bank_details_unavailable != 0
+            || result.diagnostics.bank_names_unresolved != 0)
+    {
+        eprintln!(
+            "Deposit and Check metadata (all dates): {} lines with unavailable details, {} unresolved name references",
+            result.diagnostics.bank_details_unavailable, result.diagnostics.bank_names_unresolved
+        );
+    }
     result.ledger.with_context(|| {
         format!(
             "accounting extraction is incomplete; {} fail-closed blocker(s): {}; coverage: {}",

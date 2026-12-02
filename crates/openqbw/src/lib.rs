@@ -19,13 +19,17 @@
 mod accounting;
 mod attribution_content;
 mod attribution_schema;
+mod bank_field_cursor;
+mod bank_line_index;
 mod bill_documents;
 mod bill_line_details;
 mod bill_line_index;
 mod bv_recovery;
+mod check_documents;
 mod cindex_drec;
 mod date;
 mod decoder_contract;
+mod deposit_line_details;
 mod enterprise24_accounting_pipeline;
 mod enterprise24_accounting_table;
 mod enterprise24_schema_manifest;
