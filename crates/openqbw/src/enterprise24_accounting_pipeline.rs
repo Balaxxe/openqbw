@@ -699,6 +699,16 @@ pub fn collect_enterprise24_bill_table_rows_with_context(
     bill_header_masters: &BTreeSet<u32>,
     expectation: Enterprise24TableCoverageExpectation,
 ) -> Result<Enterprise24PartialTableRows, Enterprise24AccountingPipelineError> {
+    collect_bill_rows_with_header_evidence(scan, schema, bill_header_masters, None, expectation)
+}
+
+fn collect_bill_rows_with_header_evidence(
+    scan: &EnterpriseTableScan,
+    schema: &RowSchema,
+    bill_header_masters: &BTreeSet<u32>,
+    bill_headers: Option<&crate::bill_documents::BillHeaderIndex>,
+    expectation: Enterprise24TableCoverageExpectation,
+) -> Result<Enterprise24PartialTableRows, Enterprise24AccountingPipelineError> {
     let policy = enterprise24_r21_partial_table_policy(Enterprise24AccountingTable::BillLine)
         .expect("Bill policy is static");
     if scan.target_table_id != policy.table.id() {
@@ -725,6 +735,7 @@ pub fn collect_enterprise24_bill_table_rows_with_context(
     };
     let mut records = Vec::new();
     let mut pending_carriers = Vec::new();
+    let mut memo_sources = BTreeMap::new();
     for group in &scan.candidate_groups {
         let counts = group
             .candidates
@@ -790,6 +801,16 @@ pub fn collect_enterprise24_bill_table_rows_with_context(
                     .iter()
                     .all(|candidate| is_bill_kind64_framing(&candidate.bytes))
             {
+                // Prefix consensus alone cannot establish that the remaining fields
+                // contain only a memo. Check the entire slot before using this rule.
+                if let Some(headers) = bill_headers
+                    && decoded
+                        .iter()
+                        .all(|candidate| candidate.bytes == first.bytes)
+                    && let Some((target, source)) = terminal_memo_source(&first, schema, headers)
+                {
+                    memo_sources.insert(target, source);
+                }
                 pending_carriers.push(first);
             } else {
                 coverage.decode_failures += 1;
@@ -797,8 +818,13 @@ pub fn collect_enterprise24_bill_table_rows_with_context(
             }
         }
     }
-    let accepted_carriers =
-        attested_bill_carrier_targets(&pending_carriers, &records, schema, bill_header_masters);
+    let accepted_carriers = attested_bill_carrier_targets(
+        &pending_carriers,
+        &records,
+        schema,
+        bill_header_masters,
+        &memo_sources,
+    );
     let mut pending_targets = BTreeSet::new();
     for carrier in &pending_carriers {
         let unique_target = named_u32(schema, &carrier.partial, "target_id")
@@ -983,13 +1009,40 @@ struct BillCarrierNode {
     context: (Value, Value),
 }
 
-/// A terminal carrier can close a source/split pair whose amounts are both
-/// canonical zero. The directed links and reciprocal account references prove
-/// its role independently of the zero family balance.
-fn is_bill_zero_terminal_carrier(
+/// Return the terminal's target and its unique posted Bill header's source target.
+/// A header master alone does not establish the start of the posting chain.
+fn terminal_memo_source(
+    carrier: &Enterprise24PartialRecordCandidate,
+    schema: &RowSchema,
+    headers: &crate::bill_documents::BillHeaderIndex,
+) -> Option<(u32, u32)> {
+    // The supported shape is one source, one monetary split, then the memo.
+    if !crate::bill_memo_carrier::is_terminal_bill_memo(&carrier.bytes, 2) {
+        return None;
+    }
+    let master = named_u32(schema, &carrier.partial, "transaction_id")?;
+    let target = named_u32(schema, &carrier.partial, "target_id")?;
+    let Value::Date(raw) =
+        prefix_value_by_column_name(schema, &carrier.partial, "transaction_date").ok()??
+    else {
+        return None;
+    };
+    let date = crate::MaterializedPostingDate::from_raw_minutes(raw.raw_minutes)
+        .ok()?
+        .accounting_date();
+    let header = headers.lookup(crate::EnterprisePostingTransactionType::Bill, master, date)?;
+    Some((target, header.source_target?))
+}
+
+/// Both terminal shapes must close the same directed chain with reciprocal
+/// account references. The nonzero case also requires an unpriced physical
+/// memo and an independently attested header pointing to its source leg.
+fn is_bill_terminal_carrier(
     carrier: &Enterprise24PartialRecordCandidate,
     family: &[&Enterprise24PartialRecord],
     schema: &RowSchema,
+    memo_source: Option<u32>,
+    incoming_links: &BTreeMap<u32, usize>,
 ) -> bool {
     let [first, second] = family else {
         return false;
@@ -1005,7 +1058,6 @@ fn is_bill_zero_terminal_carrier(
     if !is_bill_kind64_framing(&carrier.bytes)
         || !amount_is_empty
         || !named_null(schema, &carrier.partial, "account_id")
-        || !named_null(schema, &carrier.partial, "next_target_id")
         || named_bool(schema, &carrier.partial, "is_source_bool") != Some(false)
     {
         return false;
@@ -1041,8 +1093,21 @@ fn is_bill_zero_terminal_carrier(
     ) else {
         return false;
     };
-    source_row.has_canonical_zero_amount()
-        && split_row.has_canonical_zero_amount()
+    let Some(target) = named_u32(schema, &carrier.partial, "target_id") else {
+        return false;
+    };
+    let supported_amounts =
+        if source_row.has_canonical_zero_amount() && split_row.has_canonical_zero_amount() {
+            named_null(schema, &carrier.partial, "next_target_id")
+        } else {
+            memo_source == Some(source_row.target_record_number())
+                && source_row.signed_cents() != 0
+                && i128::from(source_row.signed_cents()) + i128::from(split_row.signed_cents()) == 0
+                && !incoming_links.contains_key(&source_row.target_record_number())
+                && incoming_links.get(&split_row.target_record_number()) == Some(&1)
+                && incoming_links.get(&target) == Some(&1)
+        };
+    supported_amounts
         && source_row.account_record_number() != split_row.account_record_number()
         && source_row.target_record_number() != split_row.target_record_number()
         && named_u32(schema, &source.partial, "next_target_id")
@@ -1068,11 +1133,24 @@ fn attested_bill_carrier_targets(
     records: &[Enterprise24PartialRecord],
     schema: &RowSchema,
     headers: &BTreeSet<u32>,
+    memo_sources: &BTreeMap<u32, u32>,
 ) -> BTreeSet<u32> {
     if carriers.is_empty() {
         return BTreeSet::new();
     }
     let mut record_targets = BTreeMap::<u32, usize>::new();
+    let mut incoming_links = BTreeMap::<u32, usize>::new();
+    if !memo_sources.is_empty() {
+        for row in records
+            .iter()
+            .map(|r| &r.partial)
+            .chain(carriers.iter().map(|r| &r.partial))
+        {
+            if let Some(next) = named_u32(schema, row, "next_target_id") {
+                *incoming_links.entry(next).or_default() += 1;
+            }
+        }
+    }
     let mut by_master = BTreeMap::<u32, Vec<&Enterprise24PartialRecord>>::new();
     for record in records {
         if let Some(target) = named_u32(schema, &record.partial, "target_id") {
@@ -1120,7 +1198,13 @@ fn attested_bill_carrier_targets(
                     family.iter().all(|record| {
                         named_u32(schema, &record.partial, "target_id")
                             .is_some_and(|id| record_targets.get(&id) == Some(&1))
-                    }) && is_bill_zero_terminal_carrier(carrier, family, schema)
+                    }) && is_bill_terminal_carrier(
+                        carrier,
+                        family,
+                        schema,
+                        memo_sources.get(&target).copied(),
+                        &incoming_links,
+                    )
                 })
             {
                 terminal_targets.insert(target);
@@ -1206,7 +1290,8 @@ fn is_attested_bill_nonposting_carrier(
     carriers: &[Enterprise24PartialRecordCandidate],
 ) -> bool {
     named_u32(schema, &carrier.partial, "target_id").is_some_and(|target| {
-        attested_bill_carrier_targets(carriers, records, schema, headers).contains(&target)
+        attested_bill_carrier_targets(carriers, records, schema, headers, &BTreeMap::new())
+            .contains(&target)
     })
 }
 
@@ -1763,6 +1848,26 @@ pub struct PostingMetadata {
 }
 
 impl PostingMetadata {
+    /// Collect Bill rows that need header context. A memo-only terminal on a
+    /// nonzero Bill requires the posted header and its source target from
+    /// the same snapshot, in addition to the physical master witnesses.
+    pub fn collect_bill_table_rows_with_headers(
+        &self,
+        scan: &EnterpriseTableScan,
+        schema: &RowSchema,
+        header_scan: &EnterpriseTableScan,
+        expectation: Enterprise24TableCoverageExpectation,
+    ) -> Result<Enterprise24PartialTableRows, Enterprise24AccountingPipelineError> {
+        let masters = collect_enterprise24_bill_header_master_witnesses(header_scan)?;
+        collect_bill_rows_with_header_evidence(
+            scan,
+            schema,
+            &masters,
+            Some(&self.bill_headers),
+            expectation,
+        )
+    }
+
     /// Reads the metadata from the same scan and catalogs used to select the posting lines.
     pub fn from_store(
         store: &opensqlany::PageStore,
@@ -3828,6 +3933,9 @@ mod journal_store_test;
 
 #[cfg(test)]
 mod bill_store_test;
+
+#[cfg(test)]
+mod bill_terminal_tests;
 
 #[cfg(test)]
 mod bank_store_test;
@@ -6181,16 +6289,20 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            attested_bill_carrier_targets(&carriers, &records, &schema, &headers),
+            attested_bill_carrier_targets(&carriers, &records, &schema, &headers, &BTreeMap::new()),
             (200..4296).collect()
         );
         carriers.reverse();
         assert_eq!(
-            attested_bill_carrier_targets(&carriers, &records, &schema, &headers).len(),
+            attested_bill_carrier_targets(&carriers, &records, &schema, &headers, &BTreeMap::new())
+                .len(),
             4096
         );
         carriers[0].partial.prefix_values[5].value = Value::Integer(200);
-        assert!(attested_bill_carrier_targets(&carriers, &records, &schema, &headers).is_empty());
+        assert!(
+            attested_bill_carrier_targets(&carriers, &records, &schema, &headers, &BTreeMap::new())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -6291,7 +6403,7 @@ mod tests {
         ));
     }
 
-    fn accounting_coverage_page(
+    pub(super) fn accounting_coverage_page(
         page_number: u32,
         table_id: u32,
         records: &[Vec<u8>],
