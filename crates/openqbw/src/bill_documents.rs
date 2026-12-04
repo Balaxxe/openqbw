@@ -18,6 +18,8 @@ type Layout = (u16, usize, bool);
 /// Fields from a unique header of the same family, master and business date.
 #[derive(Debug)]
 pub(crate) struct BillHeaderDetails {
+    /// Source posting target when its ownership is unambiguous.
+    pub(crate) source_target: Option<u32>,
     pub(crate) vendor_id: Option<u32>,
     number: Option<Option<String>>,
     memo: Option<Option<String>>,
@@ -108,6 +110,8 @@ fn collect_headers(
         .map(|c| (c.domain_id, c.width as usize, c.nulls == b'Y'))
         .collect();
     let mut headers = Headers::new();
+    let mut source_claims = BTreeMap::<u32, usize>::new();
+    let mut all_source_ids_present = true;
     let mut locations = BTreeSet::<Location>::new();
     let mut destinations = BTreeSet::<Location>::new();
     let mut complete = true;
@@ -121,6 +125,20 @@ fn collect_headers(
             complete = false;
             return;
         };
+        // The first two catalog columns are mandatory u32 master and target IDs.
+        // Count every physical Bill header, even if its later fields are unreadable.
+        // A duplicate target invalidates only its use as a chain anchor.
+        if table == Enterprise24AccountingTable::BillHeader {
+            if let Some(target) = bytes
+                .get(11..15)
+                .and_then(|v| v.try_into().ok())
+                .map(u32::from_le_bytes)
+            {
+                *source_claims.entry(target).or_default() += 1;
+            } else {
+                all_source_ids_present = false;
+            }
+        }
         complete &= locations.insert((page, slot));
         match headers.entry(master) {
             Entry::Vacant(e) => {
@@ -136,6 +154,13 @@ fn collect_headers(
         && locations.len() as u64 == expected.row_count
         && destinations.is_subset(&locations)
     {
+        if table == Enterprise24AccountingTable::BillHeader {
+            for header in headers.values_mut().flatten() {
+                header.fields.source_target = header.fields.source_target.filter(|target| {
+                    all_source_ids_present && source_claims.get(target) == Some(&1)
+                });
+            }
+        }
         headers
     } else {
         Headers::new()
@@ -175,6 +200,7 @@ fn decode_header(
     let mut date = None;
     let mut posted = true;
     let mut fields = BillHeaderDetails {
+        source_target: None,
         vendor_id: None,
         number: Some(None),
         memo: Some(None),
@@ -199,6 +225,7 @@ fn decode_header(
             _ => return None,
         };
         match (bill, i + 1) {
+            (true, 2) => fields.source_target = Some(u32::from_le_bytes(field.try_into().ok()?)),
             (_, 3) => {
                 date = Some(
                     MaterializedPostingDate::from_raw_bits(u32::from_le_bytes(
@@ -283,6 +310,8 @@ pub(crate) mod tests {
             let present = match (bill, ord) {
                 (_, 3) | (true, 4) => true,
                 (true, 5) | (false, 4) => vendor.is_some(),
+                // A vendor Bill includes all fields in the ordinary 0xff header prefix.
+                (true, 7..=11) => vendor.is_some(),
                 (_, 13) => number.is_some(),
                 (true, 31) | (false, 30) => memo.is_some(),
                 _ => !nullable,
@@ -298,6 +327,7 @@ pub(crate) mod tests {
             }
             let text = match (bill, ord) {
                 (true, 6) | (false, 5) => Some(b"SAMPLE0000000001".as_slice()),
+                (true, 7) => Some(b"TESTCONTACT00001".as_slice()),
                 (_, 13) => number,
                 (true, 31) | (false, 30) => memo,
                 _ => None,

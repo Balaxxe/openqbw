@@ -24,6 +24,7 @@ mod bank_line_index;
 mod bill_documents;
 mod bill_line_details;
 mod bill_line_index;
+mod bill_memo_carrier;
 mod bv_recovery;
 mod check_documents;
 mod cindex_drec;

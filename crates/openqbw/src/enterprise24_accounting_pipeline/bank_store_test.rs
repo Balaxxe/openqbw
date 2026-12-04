@@ -1,9 +1,8 @@
-use super::journal_store_test::{append_columns, append_row, append_table};
+use super::journal_store_test::{append_columns, append_row, append_table, schema_for};
 use super::*;
 use crate::{
-    CatalogCoverageAttestation, CatalogDefaultAttestation, CatalogDefaultEnvelope,
     EnterprisePageTransformKey, EnterpriseTableStoreScan, JournalNameKind, MaterializedPostingDate,
-    MaterializedSysColumnCollection, MaterializedSysTableCollection, adapt_complete_schema,
+    MaterializedSysColumnCollection, MaterializedSysTableCollection,
     collect_materialized_syscolumns, collect_materialized_systables, scan_enterprise_table_store,
 };
 use opensqlany::{MATERIALIZED_TABLE_PAGE_LEN, PageStore};
@@ -15,32 +14,8 @@ fn collect_rows(
     tables: &MaterializedSysTableCollection,
     catalog: &MaterializedSysColumnCollection,
 ) -> (RowSchema, Enterprise24PartialTableRows) {
-    let count =
-        crate::enterprise24_schema_manifest::validated_table_columns(&catalog.columns, table.id())
-            .unwrap()
-            .len() as u32;
-    let columns = catalog
-        .complete_materialized_schema_columns(table.id(), count)
-        .unwrap();
-    let defaults = columns
-        .iter()
-        .filter(|col| col.row_flags != 0)
-        .map(|col| CatalogDefaultEnvelope {
-            column_id: col.column_id,
-            row_flags: col.row_flags,
-            post_name_bytes: &col.post_name_bytes,
-        })
-        .collect::<Vec<_>>();
     let policy = enterprise24_r21_partial_table_policy(table).unwrap();
-    let schema = adapt_complete_schema(
-        &columns,
-        CatalogCoverageAttestation::new(table.id(), count).unwrap(),
-        policy.storage.unwrap(),
-        CatalogDefaultAttestation {
-            envelopes: &defaults,
-        },
-    )
-    .unwrap();
+    let schema = schema_for(table, catalog);
     let scan = scan.for_table(table.id()).unwrap();
     let expectation = tables.table(table.id()).unwrap().into();
     let rows = if table == Enterprise24AccountingTable::CheckLine {

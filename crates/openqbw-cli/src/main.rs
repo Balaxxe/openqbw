@@ -68,8 +68,6 @@ use openqbw::{
     QuickBooksAccrualTrialBalancePolicy, SourceSnapshotId, SysIndexEntry, SysTableEntry,
     TransactionHeader, adapt_complete_schema, attest_enterprise24_r21_catalog,
     build_enterprise24_accounting_pipeline_with_metadata,
-    collect_enterprise24_bill_header_master_witnesses,
-    collect_enterprise24_bill_table_rows_with_context,
     collect_enterprise24_bill_table_rows_with_lifecycle_schema,
     collect_enterprise24_check_prefix_table_rows,
     collect_enterprise24_general_journal_header_metadata_witnesses,
@@ -1744,6 +1742,13 @@ fn build_local_enterprise24_ledger_from_attestation(
         .context("attesting unambiguous materialized SYSTABLE expectations for required tables")?;
     let scan = scan_enterprise_table_store(store, transform_key)
         .context("scanning local QBW accounting table carriers")?;
+    let metadata = openqbw::PostingMetadata::from_store(
+        store,
+        transform_key,
+        &scan,
+        &tables,
+        &catalog.columns,
+    );
     let mut schemas = BTreeMap::new();
     let mut account_rows = None;
     let mut posting_rows = Vec::new();
@@ -1796,19 +1801,14 @@ fn build_local_enterprise24_ledger_from_attestation(
                     let bill_header_scan = scan
                         .for_table(Enterprise24AccountingTable::BillHeader.id())
                         .context("selecting materialized Bill header table for kind-64 repair")?;
-                    let bill_header_masters = collect_enterprise24_bill_header_master_witnesses(
-                        &bill_header_scan,
-                    )
-                    .context(
-                        "resolving consensus Bill-header master witnesses for kind-64 repair",
-                    )?;
-                    collect_enterprise24_bill_table_rows_with_context(
-                        &table_scan,
-                        &schema,
-                        &bill_header_masters,
-                        expectation,
-                    )
-                    .context("collecting dedicated Bill table carriers")?
+                    metadata
+                        .collect_bill_table_rows_with_headers(
+                            &table_scan,
+                            &schema,
+                            &bill_header_scan,
+                            expectation,
+                        )
+                        .context("collecting dedicated Bill table carriers")?
                 }
             }
             Enterprise24AccountingTable::CheckLine => {
@@ -1892,13 +1892,6 @@ fn build_local_enterprise24_ledger_from_attestation(
     }
     let account_rows = account_rows.context("Enterprise account table policy missing")?;
     let snapshot = SourceSnapshotId::new(snapshot_id).context("invalid --snapshot-id")?;
-    let metadata = openqbw::PostingMetadata::from_store(
-        store,
-        transform_key,
-        &scan,
-        &tables,
-        &catalog.columns,
-    );
     let mut result = build_enterprise24_accounting_pipeline_with_metadata(
         snapshot.clone(),
         &catalog.columns,

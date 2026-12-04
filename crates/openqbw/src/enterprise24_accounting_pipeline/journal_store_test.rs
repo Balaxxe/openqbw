@@ -1,6 +1,10 @@
 use super::*;
 use crate::enterprise_table_scan::tests::{page, raw};
 use crate::{
+    CatalogCoverageAttestation, CatalogDefaultAttestation, CatalogDefaultEnvelope,
+    MaterializedSysColumnCollection, adapt_complete_schema,
+};
+use crate::{
     EnterprisePageTransformKey, collect_materialized_syscolumns, collect_materialized_systables,
     scan_enterprise_table_store,
 };
@@ -71,6 +75,38 @@ pub(super) fn append_columns(bytes: &mut Vec<u8>, catalog: &str, table_id: u32) 
         let records = group.iter().map(Vec::as_slice).collect::<Vec<_>>();
         append_page(bytes, 2, &records);
     }
+}
+
+pub(super) fn schema_for(
+    table: Enterprise24AccountingTable,
+    catalog: &MaterializedSysColumnCollection,
+) -> RowSchema {
+    let count =
+        crate::enterprise24_schema_manifest::validated_table_columns(&catalog.columns, table.id())
+            .unwrap()
+            .len() as u32;
+    let columns = catalog
+        .complete_materialized_schema_columns(table.id(), count)
+        .unwrap();
+    let defaults = columns
+        .iter()
+        .filter(|col| col.row_flags != 0)
+        .map(|col| CatalogDefaultEnvelope {
+            column_id: col.column_id,
+            row_flags: col.row_flags,
+            post_name_bytes: &col.post_name_bytes,
+        })
+        .collect::<Vec<_>>();
+    let policy = enterprise24_r21_partial_table_policy(table).unwrap();
+    adapt_complete_schema(
+        &columns,
+        CatalogCoverageAttestation::new(table.id(), count).unwrap(),
+        policy.storage.unwrap(),
+        CatalogDefaultAttestation {
+            envelopes: &defaults,
+        },
+    )
+    .unwrap()
 }
 
 #[test]

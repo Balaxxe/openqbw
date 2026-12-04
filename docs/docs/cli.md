@@ -383,6 +383,12 @@ supplies only the transaction metadata established by the decoder.
 The default GL continues to show nonzero financial postings. Trial balances
 and financial statements use those postings in both workflows.
 
+An unpriced Bill memo can follow a balanced pair of posting lines. The
+reader counts it toward the source table's coverage when the complete record
+has a memo, its account and monetary fields are absent, and the posted Bill
+header and both linked postings establish its position at the end of the Bill.
+The two monetary lines appear in the GL and contribute to the trial balance.
+
 General Journal, Bill, vendor Credit, Bill Pmt-Check, Deposit and Check postings,
 including reportable zero-dollar lines, can carry three optional text fields. `name`
 is the QuickBooks display name, `document_number` retains the original
