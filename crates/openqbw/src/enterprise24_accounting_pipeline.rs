@@ -4923,10 +4923,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_check_chain_preserves_only_the_two_financial_postings_in_both_gl_modes() {
+    fn posted_check_chain_and_void_check_keep_separate_gl_activity() {
         use super::journal_store_test::{
             append_columns, append_page, append_row, append_table, schema_for,
         };
+        use crate::check_documents::tests::{sample_header, sample_line};
         use crate::{
             EnterprisePageTransformKey, MaterializedPostingDate, collect_materialized_syscolumns,
             collect_materialized_systables, scan_enterprise_table_store,
@@ -4941,7 +4942,7 @@ mod tests {
         let mut bytes = vec![0; MATERIALIZED_TABLE_PAGE_LEN];
         let catalog = include_str!("enterprise24_accounting_pipeline/bank_catalog.txt");
         append_columns(&mut bytes, catalog, table.id());
-        // Four line records on one physical page. The logical next-target order
+        // Two Check families share one physical page. The logical next-target order
         // differs from both the directory slots and the numerical target IDs.
         let mut line_table = crate::systable::tests::synth_row(
             table.id(),
@@ -4950,17 +4951,48 @@ mod tests {
             [1, 2, 3, 4],
             "abmc_check_lineitem",
         );
-        line_table[10..18].copy_from_slice(&4u64.to_le_bytes());
+        let void_header = sample_header(200, day.raw_bits(), None, None, Some(b"Voided check"));
+        let void_targets = [201, 202];
+        let zero_source = sample_line(
+            200,
+            void_targets[0],
+            11,
+            day.raw_bits(),
+            &[0, 0x81],
+            None,
+            true,
+        );
+        let zero_split = sample_line(
+            200,
+            void_targets[1],
+            12,
+            day.raw_bits(),
+            &[0, 0x81],
+            None,
+            false,
+        );
+        let companion =
+            check_companion_record(203, 200, crate::MATERIALIZED_CHECK_VOID_COMPANION_LEN);
+        line_table[10..18].copy_from_slice(&7u64.to_le_bytes());
         line_table[22..26].copy_from_slice(&1u32.to_le_bytes());
         append_row(&mut bytes, 1, &line_table);
         append_page(
             &mut bytes,
             table.id(),
-            &[&lines[2], &lines[0], &lines[3], &lines[1]],
+            &[
+                &lines[2],
+                &zero_source,
+                &lines[0],
+                &companion.bytes,
+                &lines[3],
+                &lines[1],
+                &zero_split,
+            ],
         );
-        append_table(&mut bytes, 3045, "abmc_check_header", 1);
+        append_table(&mut bytes, 3045, "abmc_check_header", 2);
         append_columns(&mut bytes, catalog, 3045);
         append_row(&mut bytes, 3045, &header);
+        append_row(&mut bytes, 3045, &void_header);
         append_table(&mut bytes, 3144, "abmc_vendor_user", 1);
         append_columns(
             &mut bytes,
@@ -5005,11 +5037,18 @@ mod tests {
         ];
         let identities =
             BTreeMap::from([(11, accounts[0].id.clone()), (12, accounts[1].id.clone())]);
-        let select = |links: &crate::check_split_links::CheckSplitLinks| {
-            try_materialized_check_dispositions(&rows, &schema, &identities, links)
-                .or_else(|_| try_partial_check_dispositions(&rows, &schema, &identities, links))
+        let select = |input: &Enterprise24PartialTableRows,
+                      links: &crate::check_split_links::CheckSplitLinks| {
+            try_materialized_check_dispositions(input, &schema, &identities, links)
+                .or_else(|_| try_partial_check_dispositions(input, &schema, &identities, links))
         };
-        assert!(select(&Default::default()).is_err());
+        assert!(select(&rows, &Default::default()).is_err());
+        let mut missing_zero_split = rows.clone();
+        missing_zero_split
+            .records
+            .retain(|record| record.bytes != zero_split);
+        assert_eq!(missing_zero_split.records.len(), 6);
+        assert!(select(&missing_zero_split, &metadata.check_split_links).is_err());
         // A balanced pair is insufficient if the selected decoder disagrees
         // with the amounts corroborated by the complete split family.
         let changed_amounts = prepare_check_dispositions(
@@ -5028,14 +5067,15 @@ mod tests {
             },
         );
         assert!(changed_amounts.is_err());
-        let mut selected = select(&metadata.check_split_links).unwrap();
-        assert_eq!(selected.len(), 4);
+        let mut selected = select(&rows, &metadata.check_split_links).unwrap();
+        assert_eq!(selected.len(), 7);
         let mut diagnostics = Enterprise24AccountingCoverageDiagnostics::default();
         for (row, disposition) in rows.records.iter().zip(&mut selected) {
             enrich_bank_disposition(table, row, disposition, &metadata, &mut diagnostics);
-            if let PostingDisposition::Excluded(exclusion) = disposition {
+            if let PostingDisposition::Excluded(exclusion) = disposition
+                && exclusion.zero_activity().is_none()
+            {
                 assert_eq!(exclusion.reason(), PostingExclusionReason::SourceOrLinkRow);
-                assert!(exclusion.zero_activity().is_none());
             }
         }
 
@@ -5052,7 +5092,7 @@ mod tests {
             snapshot,
             decoder,
             selected,
-            CompleteCoverage::new(4, 4).unwrap(),
+            CompleteCoverage::new(7, 7).unwrap(),
         )
         .unwrap();
         let ledger = LedgerAdapter::build(chart, postings).unwrap();
@@ -5060,7 +5100,23 @@ mod tests {
         let gl = ledger.general_ledger_as_of(day).unwrap();
         let (desktop, zero_rows) = ledger.general_ledger_with_zero_activity_as_of(day).unwrap();
         assert_eq!(gl, desktop);
-        assert!(zero_rows.is_empty());
+        let activity: Vec<_> = zero_rows
+            .iter()
+            .map(|r| (r.activity.id.as_str(), r.account.id.as_str()))
+            .collect();
+        assert_eq!(
+            activity,
+            [
+                (
+                    format!("enterprise24-line-3047-{}", void_targets[0]).as_str(),
+                    "bank"
+                ),
+                (
+                    format!("enterprise24-line-3047-{}", void_targets[1]).as_str(),
+                    "expense"
+                ),
+            ]
+        );
         let actual: Vec<_> = gl
             .entries
             .iter()

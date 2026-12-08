@@ -2,8 +2,9 @@
 //! Each edge is admitted only after tracing its full family from the unique
 //! posted header to the final priced target.
 use crate::{
-    AccountingDate, Enterprise24AccountingTable, EnterpriseTableStoreScan, MaterializedPostingDate,
-    MaterializedSysTableCollection, SysColumn, TransactionId,
+    AccountingDate, Enterprise24AccountingTable, EnterpriseTableStoreScan,
+    MaterializedCheckVoidCompanionCarrier, MaterializedPostingDate, MaterializedSysTableCollection,
+    SysColumn, TransactionId,
     bank_field_cursor::{BankColumn, walk_bank_fields},
     check_documents::CheckHeaderIndex,
     materialized_numeric::MaterializedPostingCents,
@@ -57,11 +58,37 @@ impl Target {
         if layout.len() != fields.len() || bytes.get(2) != Some(&0) {
             return None;
         }
+        let mut saw_next = false;
         let tail = walk_bank_fields(bytes, 3, layout, |ordinal, v| {
             fields[ordinal - 1] = v;
+            saw_next |= ordinal == 11;
             Some(())
-        })?;
-        if !tail.is_empty() {
+        });
+        // Financial selection recognizes these envelopes before considering
+        // ordinary targets. Only their identities and catalog-decoded prefix
+        // participate in ownership checks. Their suffix may be opaque, and
+        // the financial strategy still verifies the separate void lifecycle.
+        if let Ok(companion) = MaterializedCheckVoidCompanionCarrier::parse(bytes) {
+            let id = companion.target_record_number();
+            let master = companion.master_record_number();
+            if !saw_next
+                || id == master
+                || integer(fields[0]) != Some(id)
+                || integer(fields[1]) != Some(master)
+            {
+                return None;
+            }
+            return Some(Self {
+                id,
+                master,
+                next: integer(fields[10]).filter(|&v| v != 0),
+                sibling: None,
+                date: None,
+                order: None,
+                role: None,
+            });
+        }
+        if !tail?.is_empty() {
             return None;
         }
         let field = |ord: usize| fields[ord - 1];
@@ -381,6 +408,57 @@ pub(crate) mod tests {
             })
             .collect();
         (header, lines)
+    }
+
+    #[test]
+    fn opaque_void_companions_preserve_ownership_without_becoming_chain_members() {
+        let date = MaterializedPostingDate::from_ymd(2002, 3, 4).unwrap();
+        let (_, rows) = chain_fixture(70, [501, 89, 675, 207], [11, 12], date.raw_bits());
+        let cols = layout(3047);
+        let mut fields = BTreeMap::new();
+        walk_bank_fields(&rows[1], 3, &cols, |ord, value| {
+            if let Some(v) = value {
+                fields.insert(ord, v.to_vec());
+            }
+            Some(())
+        })
+        .unwrap();
+        let opaque = |id: u32, master: u32, next: u32, len: usize| {
+            let mut fields = fields.clone();
+            for (ord, v) in [(1, id), (2, master), (11, next)] {
+                fields.insert(ord, v.to_le_bytes().to_vec());
+            }
+            let mut bytes = encode(3047, fields);
+            bytes.resize(len, 0xff);
+            bytes[..2].copy_from_slice(&(len as u16).to_le_bytes());
+            bytes
+        };
+        let len = crate::MATERIALIZED_CHECK_VOID_COMPANION_LEN;
+        let lookup = |extra: &[u8]| {
+            let mut nodes = BTreeMap::new();
+            for b in rows.iter().map(Vec::as_slice).chain([extra]) {
+                let n = Target::decode(b, &cols)?;
+                if nodes.insert(n.id, n).is_some() {
+                    return None;
+                }
+            }
+            CheckSplitLinks::from_targets(&nodes, |_, _| Some(501)).verified_endpoints(
+                70,
+                date.accounting_date(),
+                89,
+                675,
+                11,
+            )
+        };
+        let unrelated = opaque(90, 96, 0, len);
+        let node = Target::decode(&unrelated, &cols).unwrap();
+        assert_eq!((node.id, node.master, node.next), (90, 96, None));
+        assert!(node.role.is_none());
+        assert!(lookup(&unrelated).is_some());
+        assert!(lookup(&opaque(89, 96, 0, len)).is_none()); // duplicate target ID
+        assert!(lookup(&opaque(90, 70, 0, len)).is_none()); // extra same-master member
+        assert!(lookup(&opaque(90, 96, 675, len)).is_none()); // conflicting incoming edge
+        assert!(lookup(&opaque(90, 96, 0, len - 1)).is_none()); // unsupported opaque envelope
     }
 
     #[test]
