@@ -85,7 +85,8 @@ fn verify_bank_rows(
         (12, AccountId::new("split").unwrap()),
     ]);
     let dispositions = if is_check {
-        try_materialized_check_dispositions(&rows, &schema, &accounts).unwrap()
+        try_materialized_check_dispositions(&rows, &schema, &accounts, &metadata.check_split_links)
+            .unwrap()
     } else {
         let structural = deposit_nonposting_header_record_ids(&rows.records, &schema).unwrap();
         validate_partial_zero_families(table, &rows.records, &schema, &structural).unwrap();
