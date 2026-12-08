@@ -1845,6 +1845,7 @@ pub struct PostingMetadata {
     bill_lines: crate::bill_line_index::BillLineIndex,
     bank_lines: crate::bank_line_index::BankLineIndex,
     check_headers: crate::check_documents::CheckHeaderIndex,
+    check_split_links: crate::check_split_links::CheckSplitLinks,
 }
 
 impl PostingMetadata {
@@ -1876,15 +1877,22 @@ impl PostingMetadata {
         tables: &crate::MaterializedSysTableCollection,
         columns: &[SysColumn],
     ) -> Self {
+        let check_headers =
+            crate::check_documents::CheckHeaderIndex::from_scan(scan, tables, columns);
+        let check_split_links = crate::check_split_links::CheckSplitLinks::from_scan(
+            scan,
+            tables,
+            columns,
+            &check_headers,
+        );
         Self {
             names: crate::GeneralJournalNameIndex::from_store(store, key, scan, tables, columns),
             headers: crate::GeneralJournalHeaderIndex::from_scan(scan, tables, columns),
             bill_headers: crate::bill_documents::BillHeaderIndex::from_scan(scan, tables, columns),
             bill_lines: crate::bill_line_index::BillLineIndex::from_scan(scan, tables, columns),
             bank_lines: crate::bank_line_index::BankLineIndex::from_scan(scan, tables, columns),
-            check_headers: crate::check_documents::CheckHeaderIndex::from_scan(
-                scan, tables, columns,
-            ),
+            check_headers,
+            check_split_links,
         }
     }
 }
@@ -2109,8 +2117,9 @@ pub fn build_enterprise24_accounting_pipeline_with_metadata(
         }
         if table == Enterprise24AccountingTable::CheckLine {
             let selected = schemas.get(&table.id()).ok_or(()).and_then(|schema| {
-                try_materialized_check_dispositions(rows, schema, &identity_map)
-                    .or_else(|_| try_partial_check_dispositions(rows, schema, &identity_map))
+                let links = &metadata.check_split_links;
+                try_materialized_check_dispositions(rows, schema, &identity_map, links)
+                    .or_else(|_| try_partial_check_dispositions(rows, schema, &identity_map, links))
             });
             diagnostics.posting_candidates += rows.records.len() as u64;
             match selected {
@@ -2793,8 +2802,9 @@ fn try_materialized_check_dispositions(
     rows: &Enterprise24PartialTableRows,
     schema: &RowSchema,
     identity_map: &BTreeMap<u32, AccountId>,
+    links: &crate::check_split_links::CheckSplitLinks,
 ) -> Result<Vec<PostingDisposition>, ()> {
-    prepare_check_dispositions(rows, schema, identity_map, |record| {
+    prepare_check_dispositions(rows, schema, identity_map, links, |record| {
         adapt_check_observation(record, schema)
     })
 }
@@ -2873,8 +2883,9 @@ fn try_partial_check_dispositions(
     rows: &Enterprise24PartialTableRows,
     schema: &RowSchema,
     identity_map: &BTreeMap<u32, AccountId>,
+    links: &crate::check_split_links::CheckSplitLinks,
 ) -> Result<Vec<PostingDisposition>, ()> {
-    prepare_check_dispositions(rows, schema, identity_map, |record| {
+    prepare_check_dispositions(rows, schema, identity_map, links, |record| {
         adapt_enterprise_posting_row_partial(
             Enterprise24AccountingTable::CheckLine,
             schema,
@@ -2895,8 +2906,8 @@ struct CompactCheckSourceLink {
 
 /// The compact kind-64 source row is an observed, schema-bound link carrier.
 /// Its nullable principal fields cannot be interpreted as a posting.  Admission
-/// is deliberately deferred until its named next target is retained in the
-/// same balanced Check family.
+/// is deferred until its link reaches a retained posting in the same balanced
+/// Check, either directly or through a split chain proven from the header and lines.
 fn compact_check_source_link(
     record: &Enterprise24PartialRecord,
     schema: &RowSchema,
@@ -3077,6 +3088,7 @@ fn prepare_check_dispositions(
     rows: &Enterprise24PartialTableRows,
     schema: &RowSchema,
     identity_map: &BTreeMap<u32, AccountId>,
+    links: &crate::check_split_links::CheckSplitLinks,
     adapt: impl Fn(&Enterprise24PartialRecord) -> Result<EnterprisePostingAdaptation, ()>,
 ) -> Result<Vec<PostingDisposition>, ()> {
     let mut observations = Vec::with_capacity(rows.records.len());
@@ -3121,20 +3133,46 @@ fn prepare_check_dispositions(
         .iter()
         .flatten()
         .filter_map(|adaptation| match adaptation {
-            EnterprisePostingAdaptation::Posting(row) => Some((
-                row.target_id,
-                (row.transaction_id, row.transaction_date, row.account_id),
-            )),
+            EnterprisePostingAdaptation::Posting(row) => Some((row.target_id, row.clone())),
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
     let mut compact_next_targets = BTreeSet::new();
+    let compact_targets: BTreeSet<_> = compact_sources
+        .values()
+        .map(|link| link.target_id)
+        .collect();
     for (index, source) in compact_sources {
-        let next = retained.get(&source.next_target_id).ok_or(())?;
-        if next.0 != source.transaction_id
-            || next.1 != source.transaction_date
-            || next.2 == source.sibling_account_id
-            || !identity_map.contains_key(&u32::try_from(next.2).map_err(|_| ())?)
+        let next = if let Some(direct) = retained.get(&source.next_target_id) {
+            direct
+        } else {
+            if !compact_targets.contains(&source.next_target_id) {
+                return Err(());
+            }
+            let (bank, detail) = links
+                .verified_endpoints(
+                    source.transaction_id,
+                    source.transaction_date,
+                    source.target_id,
+                    source.next_target_id,
+                    source.sibling_account_id,
+                )
+                .ok_or(())?;
+            let verified = |endpoint: crate::check_split_links::VerifiedCheckPosting| {
+                retained.get(&endpoint.target).filter(|row| {
+                    row.transaction_id == source.transaction_id
+                        && row.transaction_date == source.transaction_date
+                        && row.account_id == endpoint.account
+                        && row.amount_cents == endpoint.cents
+                })
+            };
+            verified(bank).ok_or(())?;
+            verified(detail).ok_or(())?
+        };
+        if next.transaction_id != source.transaction_id
+            || next.transaction_date != source.transaction_date
+            || next.account_id == source.sibling_account_id
+            || !identity_map.contains_key(&u32::try_from(next.account_id).map_err(|_| ())?)
             || !identity_map
                 .contains_key(&u32::try_from(source.sibling_account_id).map_err(|_| ())?)
             || !compact_next_targets.insert(source.next_target_id)
@@ -3268,10 +3306,16 @@ fn validate_check_master_balances(rows: &[Enterprise24PartialRecord]) -> Result<
         records: rows.to_vec(),
         coverage: Enterprise24PartialTableCoverage::default(),
     };
-    prepare_check_dispositions(&table, &RowSchema::new(Vec::new()), &accounts, |record| {
-        let row = MaterializedCheckPostingRow::parse(&record.bytes).map_err(|_| ())?;
-        adapt_materialized_check_posting_row(&row).map_err(|_| ())
-    })
+    prepare_check_dispositions(
+        &table,
+        &RowSchema::new(Vec::new()),
+        &accounts,
+        &Default::default(),
+        |record| {
+            let row = MaterializedCheckPostingRow::parse(&record.bytes).map_err(|_| ())?;
+            adapt_materialized_check_posting_row(&row).map_err(|_| ())
+        },
+    )
     .map(|_| ())
 }
 
@@ -4555,8 +4599,13 @@ mod tests {
             (7, AccountId::new("companion-zero-account-7").unwrap()),
             (8, AccountId::new("companion-zero-account-8").unwrap()),
         ]);
-        let selected =
-            try_materialized_check_dispositions(&rows, &deposit_schema(), &accounts).unwrap();
+        let selected = try_materialized_check_dispositions(
+            &rows,
+            &deposit_schema(),
+            &accounts,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(selected.len(), 3);
         assert!(
             selected
@@ -4576,8 +4625,13 @@ mod tests {
             coverage: Enterprise24PartialTableCoverage::default(),
         };
         assert!(
-            try_materialized_check_dispositions(&duplicate_rows, &deposit_schema(), &accounts)
-                .is_err()
+            try_materialized_check_dispositions(
+                &duplicate_rows,
+                &deposit_schema(),
+                &accounts,
+                &Default::default()
+            )
+            .is_err()
         );
 
         let collision_rows = Enterprise24PartialTableRows {
@@ -4594,8 +4648,13 @@ mod tests {
             coverage: Enterprise24PartialTableCoverage::default(),
         };
         assert!(
-            try_materialized_check_dispositions(&collision_rows, &deposit_schema(), &accounts)
-                .is_err()
+            try_materialized_check_dispositions(
+                &collision_rows,
+                &deposit_schema(),
+                &accounts,
+                &Default::default()
+            )
+            .is_err()
         );
     }
 
@@ -4614,8 +4673,13 @@ mod tests {
             (7, AccountId::new("neutral-zero-account-7").unwrap()),
             (8, AccountId::new("neutral-zero-account-8").unwrap()),
         ]);
-        let dispositions =
-            try_materialized_check_dispositions(&rows, &deposit_schema(), &accounts).unwrap();
+        let dispositions = try_materialized_check_dispositions(
+            &rows,
+            &deposit_schema(),
+            &accounts,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(dispositions.len(), 2);
         assert!(
             dispositions
@@ -4636,8 +4700,13 @@ mod tests {
             coverage: Enterprise24PartialTableCoverage::default(),
         };
         assert!(
-            try_materialized_check_dispositions(&rows, &deposit_schema(), &BTreeMap::new())
-                .is_err()
+            try_materialized_check_dispositions(
+                &rows,
+                &deposit_schema(),
+                &BTreeMap::new(),
+                &Default::default()
+            )
+            .is_err()
         );
     }
 
@@ -4657,8 +4726,13 @@ mod tests {
             (7, AccountId::new("mixed-check-account-7").unwrap()),
             (8, AccountId::new("mixed-check-account-8").unwrap()),
         ]);
-        let dispositions =
-            try_materialized_check_dispositions(&rows, &deposit_schema(), &accounts).unwrap();
+        let dispositions = try_materialized_check_dispositions(
+            &rows,
+            &deposit_schema(),
+            &accounts,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(dispositions.len(), 3);
         assert_eq!(
             dispositions
@@ -4673,7 +4747,15 @@ mod tests {
             100,
             crate::MATERIALIZED_CHECK_VOID_COMPANION_LONG_LEN,
         ));
-        assert!(try_materialized_check_dispositions(&rows, &deposit_schema(), &accounts).is_err());
+        assert!(
+            try_materialized_check_dispositions(
+                &rows,
+                &deposit_schema(),
+                &accounts,
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     pub(super) fn schema_check_record(
@@ -4841,6 +4923,171 @@ mod tests {
     }
 
     #[test]
+    fn compact_check_chain_preserves_only_the_two_financial_postings_in_both_gl_modes() {
+        use super::journal_store_test::{
+            append_columns, append_page, append_row, append_table, schema_for,
+        };
+        use crate::{
+            EnterprisePageTransformKey, MaterializedPostingDate, collect_materialized_syscolumns,
+            collect_materialized_systables, scan_enterprise_table_store,
+        };
+        use opensqlany::{MATERIALIZED_TABLE_PAGE_LEN, PageStore};
+
+        let day = MaterializedPostingDate::from_ymd(2003, 7, 9).unwrap();
+        let table = Enterprise24AccountingTable::CheckLine;
+        let targets = [501, 89, 675, 207];
+        let (header, lines) =
+            crate::check_split_links::tests::chain_fixture(70, targets, [11, 12], day.raw_bits());
+        let mut bytes = vec![0; MATERIALIZED_TABLE_PAGE_LEN];
+        let catalog = include_str!("enterprise24_accounting_pipeline/bank_catalog.txt");
+        append_columns(&mut bytes, catalog, table.id());
+        // Four line records on one physical page. The logical next-target order
+        // differs from both the directory slots and the numerical target IDs.
+        let mut line_table = crate::systable::tests::synth_row(
+            table.id(),
+            table.id().into(),
+            0,
+            [1, 2, 3, 4],
+            "abmc_check_lineitem",
+        );
+        line_table[10..18].copy_from_slice(&4u64.to_le_bytes());
+        line_table[22..26].copy_from_slice(&1u32.to_le_bytes());
+        append_row(&mut bytes, 1, &line_table);
+        append_page(
+            &mut bytes,
+            table.id(),
+            &[&lines[2], &lines[0], &lines[3], &lines[1]],
+        );
+        append_table(&mut bytes, 3045, "abmc_check_header", 1);
+        append_columns(&mut bytes, catalog, 3045);
+        append_row(&mut bytes, 3045, &header);
+        append_table(&mut bytes, 3144, "abmc_vendor_user", 1);
+        append_columns(
+            &mut bytes,
+            include_str!("enterprise24_accounting_pipeline/journal_catalog.txt"),
+            3144,
+        );
+        append_row(
+            &mut bytes,
+            3144,
+            &crate::journal_names::tests::sample_vendor(7, b"Sample payee"),
+        );
+
+        let store = PageStore::from_bytes(bytes).unwrap();
+        let key = EnterprisePageTransformKey::from_high_word(0x019f);
+        let scan = scan_enterprise_table_store(&store, key).unwrap();
+        let tables = collect_materialized_systables(&store, key).unwrap();
+        let columns = collect_materialized_syscolumns(&store, key).unwrap();
+        let metadata = PostingMetadata::from_store(&store, key, &scan, &tables, &columns.columns);
+        let schema = schema_for(table, &columns);
+        let rows = collect_enterprise24_check_prefix_table_rows(
+            &scan.for_table(table.id()).unwrap(),
+            &schema,
+            tables.table(table.id()).unwrap().into(),
+        )
+        .unwrap();
+        assert!(rows.coverage.is_complete());
+        let accounts = [
+            Account::new(
+                AccountId::new("bank").unwrap(),
+                "Bank",
+                AccountType::Asset,
+                true,
+            )
+            .unwrap(),
+            Account::new(
+                AccountId::new("expense").unwrap(),
+                "Expense",
+                AccountType::Expense,
+                true,
+            )
+            .unwrap(),
+        ];
+        let identities =
+            BTreeMap::from([(11, accounts[0].id.clone()), (12, accounts[1].id.clone())]);
+        let select = |links: &crate::check_split_links::CheckSplitLinks| {
+            try_materialized_check_dispositions(&rows, &schema, &identities, links)
+                .or_else(|_| try_partial_check_dispositions(&rows, &schema, &identities, links))
+        };
+        assert!(select(&Default::default()).is_err());
+        // A balanced pair is insufficient if the selected decoder disagrees
+        // with the amounts corroborated by the complete split family.
+        let changed_amounts = prepare_check_dispositions(
+            &rows,
+            &schema,
+            &identities,
+            &metadata.check_split_links,
+            |record| {
+                let mut observation =
+                    adapt_enterprise_posting_row_partial(table, &schema, &record.partial)
+                        .map_err(|_| ())?;
+                if let EnterprisePostingAdaptation::Posting(row) = &mut observation {
+                    row.amount_cents *= 2;
+                }
+                Ok(observation)
+            },
+        );
+        assert!(changed_amounts.is_err());
+        let mut selected = select(&metadata.check_split_links).unwrap();
+        assert_eq!(selected.len(), 4);
+        let mut diagnostics = Enterprise24AccountingCoverageDiagnostics::default();
+        for (row, disposition) in rows.records.iter().zip(&mut selected) {
+            enrich_bank_disposition(table, row, disposition, &metadata, &mut diagnostics);
+            if let PostingDisposition::Excluded(exclusion) = disposition {
+                assert_eq!(exclusion.reason(), PostingExclusionReason::SourceOrLinkRow);
+                assert!(exclusion.zero_activity().is_none());
+            }
+        }
+
+        let snapshot = SourceSnapshotId::new("sample-check-chain").unwrap();
+        let decoder = DecoderIdentity::new("sample-decoder").unwrap();
+        let chart = DecodedAccounts::new(
+            snapshot.clone(),
+            decoder.clone(),
+            accounts,
+            CompleteCoverage::new(2, 2).unwrap(),
+        )
+        .unwrap();
+        let postings = DecodedPostings::new(
+            snapshot,
+            decoder,
+            selected,
+            CompleteCoverage::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let ledger = LedgerAdapter::build(chart, postings).unwrap();
+        let day = day.accounting_date();
+        let gl = ledger.general_ledger_as_of(day).unwrap();
+        let (desktop, zero_rows) = ledger.general_ledger_with_zero_activity_as_of(day).unwrap();
+        assert_eq!(gl, desktop);
+        assert!(zero_rows.is_empty());
+        let actual: Vec<_> = gl
+            .entries
+            .iter()
+            .map(|entry| {
+                let p = &entry.posting;
+                assert_eq!(p.document_number.as_deref(), Some("0007"));
+                assert_eq!(p.name.as_deref(), Some("Sample payee"));
+                (
+                    p.id.as_str(),
+                    p.account_id.as_str(),
+                    p.signed_minor_units,
+                    p.memo.as_deref(),
+                )
+            })
+            .collect();
+        let bank_id = format!("enterprise24-line-3047-{}", targets[0]);
+        let detail_id = format!("enterprise24-line-3047-{}", targets[3]);
+        assert_eq!(
+            actual,
+            [
+                (bank_id.as_str(), "bank", -700, Some("Bank line")),
+                (detail_id.as_str(), "expense", 700, Some("Expense line")),
+            ]
+        );
+    }
+
+    #[test]
     fn compact_check_source_link_requires_exact_schema_and_retained_balanced_target() {
         let schema = compact_check_schema();
         let accounts = BTreeMap::from([
@@ -4860,7 +5107,9 @@ mod tests {
             compact_schema_posting(2, 10, 8, 0xbf),
             compact_schema_posting(3, 10, 7, 0x3f),
         ]);
-        assert!(try_partial_check_dispositions(&valid, &schema, &accounts).is_ok());
+        assert!(
+            try_partial_check_dispositions(&valid, &schema, &accounts, &Default::default()).is_ok()
+        );
 
         let mut wrong_kind = source.clone();
         wrong_kind.bytes[3] = 0x63;
@@ -4877,7 +5126,8 @@ mod tests {
                         compact_schema_posting(3, 10, 7, 0x3f)
                     ]),
                     &schema,
-                    &accounts
+                    &accounts,
+                    &Default::default()
                 )
                 .is_err()
             );
@@ -4899,7 +5149,8 @@ mod tests {
                         compact_schema_posting(3, 10, 7, 0x3f),
                     ]),
                     &schema,
-                    &accounts
+                    &accounts,
+                    &Default::default()
                 )
                 .is_err()
             );
@@ -4912,7 +5163,8 @@ mod tests {
                     compact_schema_posting(3, 10, 7, 0x3f)
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4925,7 +5177,8 @@ mod tests {
                     compact_schema_posting(3, 10, 7, 0x3f),
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4939,7 +5192,8 @@ mod tests {
                     compact_schema_posting(3, 10, 7, 0x3f),
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4951,7 +5205,8 @@ mod tests {
                     compact_schema_posting(2, 10, 7, 0x3f),
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4965,7 +5220,8 @@ mod tests {
                     compact_schema_posting(3, 10, 7, 0x3f)
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4981,7 +5237,8 @@ mod tests {
                     compact_schema_posting(3, 10, 7, 0x3f)
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -4993,7 +5250,8 @@ mod tests {
                     compact_schema_posting(3, 11, 7, 0x3f)
                 ]),
                 &schema,
-                &accounts
+                &accounts,
+                &Default::default()
             )
             .is_err()
         );
@@ -5017,7 +5275,9 @@ mod tests {
             coverage: Enterprise24PartialTableCoverage::default(),
         };
         let valid = rows(vec![companion.clone(), first.clone(), second.clone()]);
-        let result = try_partial_check_dispositions(&valid, &schema, &accounts).unwrap();
+        let result =
+            try_partial_check_dispositions(&valid, &schema, &accounts, &Default::default())
+                .unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(
             result
@@ -5060,7 +5320,15 @@ mod tests {
             vec![companion, first, schema_check_record(102, 100, 99, true)],
         ];
         for records in invalid_families {
-            assert!(try_partial_check_dispositions(&rows(records), &schema, &accounts).is_err());
+            assert!(
+                try_partial_check_dispositions(
+                    &rows(records),
+                    &schema,
+                    &accounts,
+                    &Default::default()
+                )
+                .is_err()
+            );
         }
     }
 
@@ -5096,7 +5364,9 @@ mod tests {
             ],
             coverage: Enterprise24PartialTableCoverage::default(),
         };
-        let selected = try_materialized_check_dispositions(&rows, &schema, &accounts).unwrap();
+        let selected =
+            try_materialized_check_dispositions(&rows, &schema, &accounts, &Default::default())
+                .unwrap();
         assert_eq!(selected.len(), 3);
         assert_eq!(
             selected
@@ -5111,7 +5381,15 @@ mod tests {
 
         let mut unknown_account = rows.clone();
         unknown_account.records[1] = bridged_check_zero(101, 100, 99);
-        assert!(try_materialized_check_dispositions(&unknown_account, &schema, &accounts).is_err());
+        assert!(
+            try_materialized_check_dispositions(
+                &unknown_account,
+                &schema,
+                &accounts,
+                &Default::default()
+            )
+            .is_err()
+        );
 
         let mut mismatched_target = first.clone();
         mismatched_target.bytes[12..16].copy_from_slice(&199_u32.to_le_bytes());

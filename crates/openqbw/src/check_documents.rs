@@ -12,11 +12,15 @@ use std::collections::{BTreeMap, btree_map::Entry};
 #[derive(Debug)]
 pub(crate) struct CheckHeaderDetails {
     date: AccountingDate,
+    split_source: Option<u32>,
     number: Option<Option<String>>,
     memo: Option<Option<String>>,
 }
 
 impl CheckHeaderDetails {
+    pub(crate) fn split_source(&self) -> Option<u32> {
+        self.split_source
+    }
     pub(crate) fn document_number(&self) -> Option<Option<&str>> {
         self.number.as_ref().map(Option::as_deref)
     }
@@ -48,14 +52,34 @@ impl CheckHeaderIndex {
             .into_iter()
             .map(|c| (c.domain_id, c.width as usize, c.nulls == b'Y'))
             .collect();
+        Self::from_headers(expected.row_count, &layout, |visit| {
+            scan.visit_consensus_records(id, visit)
+        })
+    }
+
+    fn from_headers(
+        expected_count: u64,
+        layout: &[BankColumn],
+        visit: impl FnOnce(&mut dyn FnMut(&[u8])) -> bool,
+    ) -> Self {
+        let mut source_counts = BTreeMap::<u32, usize>::new();
+        let mut source_ids_complete = true;
         let mut result = Self::default();
         let mut count = 0u64;
         let mut complete = true;
-        let agreed = scan.visit_consensus_records(id, |bytes| {
+        let agreed = visit(&mut |bytes| {
             let Some(master) = header_master(bytes) else {
                 complete = false;
                 return;
             };
+            // Source target follows the mandatory master. Count all claims,
+            // including inactive or otherwise unsupported header rows.
+            match bytes.get(12..16).and_then(u32_field) {
+                Some(id) => {
+                    *source_counts.entry(id).or_default() += 1;
+                }
+                None => source_ids_complete = false,
+            }
             count += 1;
             match result
                 .0
@@ -65,11 +89,16 @@ impl CheckHeaderIndex {
                     e.insert(None);
                 }
                 Entry::Vacant(e) => {
-                    e.insert(decode_header(bytes, &layout));
+                    e.insert(decode_header(bytes, layout));
                 }
             }
         });
-        if agreed && complete && count == expected.row_count {
+        if agreed && complete && count == expected_count {
+            for header in result.0.values_mut().flatten() {
+                header.split_source = header
+                    .split_source
+                    .filter(|id| source_ids_complete && source_counts.get(id) == Some(&1));
+            }
             result
         } else {
             Self::default()
@@ -102,10 +131,13 @@ fn identity(bytes: &[u8]) -> bool {
 fn decode_header(bytes: &[u8], layout: &[BankColumn]) -> Option<CheckHeaderDetails> {
     header_master(bytes)?;
     let mut date = None;
+    let mut source = None;
+    let mut split = false;
     let mut number = Some(None);
     let mut memo = Some(None);
     let tail = walk_bank_fields(bytes, 4, layout, |ordinal, field| {
         match ordinal {
+            2 => source = field.and_then(u32_field).filter(|&id| id != 0),
             3 => {
                 date = Some(
                     MaterializedPostingDate::from_raw_bits(u32_field(field?)?)
@@ -117,6 +149,7 @@ fn decode_header(bytes: &[u8], layout: &[BankColumn]) -> Option<CheckHeaderDetai
             9 if !identity(field?) => return None,
             16 => number = field.map_or(Some(None), |v| decode_journal_text(v).map(Some)),
             20 | 21 if field != Some(&[0]) => return None,
+            22 => split = field == Some(&[1]),
             35 => memo = field.map_or(Some(None), |v| decode_journal_text(v).map(Some)),
             _ => {}
         }
@@ -127,6 +160,7 @@ fn decode_header(bytes: &[u8], layout: &[BankColumn]) -> Option<CheckHeaderDetai
     }
     Some(CheckHeaderDetails {
         date: date?,
+        split_source: source.filter(|_| split),
         number,
         memo,
     })
@@ -198,7 +232,7 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn layout(table: u32) -> Vec<BankColumn> {
+    pub(crate) fn layout(table: u32) -> Vec<BankColumn> {
         include_str!("enterprise24_accounting_pipeline/bank_catalog.txt")
             .lines()
             .filter_map(|line| {
@@ -214,7 +248,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn encode(table: u32, fields: BTreeMap<usize, Vec<u8>>) -> Vec<u8> {
+    pub(crate) fn encode(table: u32, fields: BTreeMap<usize, Vec<u8>>) -> Vec<u8> {
         let columns = layout(table);
         let header = table == 3045;
         let start = if header { 4 } else { 3 };
@@ -386,6 +420,41 @@ pub(crate) mod tests {
         let row = sample_header(40, date_raw(), None, None, None);
         let r = decode_header(&row, &layout(3045)).unwrap();
         assert_eq!((r.document_number(), r.memo()), (Some(None), Some(None)));
+    }
+
+    #[test]
+    fn split_header_targets_must_be_unambiguous_across_masters() {
+        let date = MaterializedPostingDate::from_ymd(2002, 3, 4).unwrap();
+        let master = 11u32;
+        let distinct = 13u32;
+        let (first, _) = crate::check_split_links::tests::chain_fixture(
+            master,
+            [20, 21, 22, 23],
+            [1, 2],
+            date.raw_bits(),
+        );
+        let (second, _) = crate::check_split_links::tests::chain_fixture(
+            distinct,
+            [20, 31, 32, 33],
+            [1, 2],
+            date.raw_bits(),
+        );
+        let headers = CheckHeaderIndex::from_headers(2, &layout(3045), |visit| {
+            visit(&first);
+            visit(&second);
+            true
+        });
+        for id in [master, distinct] {
+            let observed = headers
+                .lookup(
+                    &TransactionId::from_enterprise24_record(id.into()),
+                    date.accounting_date(),
+                )
+                .unwrap();
+            assert_eq!(observed.split_source(), None);
+            assert_eq!(observed.document_number(), Some(Some("0007")));
+            assert_eq!(observed.memo(), Some(Some("Check header")));
+        }
     }
 
     #[test]

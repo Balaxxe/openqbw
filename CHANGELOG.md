@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- General Ledger and Trial Balance exports now recognize posted Checks with
+  consecutive accountless split lines between the bank and detail postings.
+  Only the two monetary lines affect the reports.
 - Check extraction accounts for one extra empty page when all catalogued
   pages and rows are present and every candidate agrees on its directory.
 - General Journal extraction reads linked rows with an additional nullable
