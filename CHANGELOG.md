@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Upgraded `rusqlite` from 0.40 to 0.41, which bundles SQLite 3.54 and clears
+  RUSTSEC-2026-0459.
 - Operational exports and migrations now reject input/output aliases, stage
   complete artifacts before publication, and require `--force` to replace an
   existing destination. Trial Balance failures hide account-level details
